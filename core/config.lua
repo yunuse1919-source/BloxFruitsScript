@@ -11,7 +11,7 @@ Config.Features = {
     FruitSniper     = false,  -- Background service (non-blocking)
     AutoGrabFruit   = false,  -- Priority 1
     AutoRaid        = false,  -- Priority 2
-    AutoBuyChip     = false,  -- Companion to AutoRaid
+    AutoBuyChip     = false,  -- Companion / standalone Raid Chip buyer
     AutoEliteHunter = false,  -- Priority 3
     AutoSeaEvent    = false,  -- Priority 4
     BerryFarm       = false,  -- Priority 5
@@ -37,8 +37,9 @@ Config.Combat = {
     AutoBuso      = true,
     BringMob      = true,
     BringMobRange = 250,      -- studs
-    AttackRange   = 20,       -- studs
-    AttackOffset  = Vector3.new(0, 14, 0),
+    HitRadius     = 65,       -- studs for RE/RegisterHit multi-target capture
+    AttackRange   = 18,       -- studs
+    AttackOffset  = Vector3.new(0, 14, 0), -- 12-16 studs directly above target
 }
 
 -- ── Fruit Sniper / Auto Grab ─────────────────────────────────
@@ -67,12 +68,20 @@ Config.Berry = {
 
 -- ── Raid ─────────────────────────────────────────────────────
 Config.Raid = {
-    SelectedRaid   = "Flame",
-    AutoNextIsland = true,
+    SelectedRaid      = "Flame",
+    AutoNextIsland    = true,
+    TradeFruitForChip = false, -- if Beli chip purchase is on cooldown, trade cheap inventory fruit
     List = {
         "Flame", "Ice", "Quake", "Light", "Dark",
         "Spider", "Rumble", "Magma", "Buddha", "Sand",
         "Phoenix", "Dough",
+    },
+    CheapFruits = {
+        "Rocket-Rocket", "Spin-Spin", "Chop-Chop", "Spring-Spring",
+        "Bomb-Bomb", "Smoke-Smoke", "Spike-Spike", "Flame-Flame",
+        "Falcon-Falcon", "Ice-Ice", "Sand-Sand", "Dark-Dark",
+        "Diamond-Diamond", "Light-Light", "Rubber-Rubber", "Barrier-Barrier",
+        "Ghost-Ghost", "Magma-Magma", "Quake-Quake",
     },
     -- Sea 2 Hot & Cold / Sea 3 Castle on the Sea Raid Lab centers
     LabEntrance = {
@@ -93,7 +102,7 @@ Config.Elite = {
     Target      = "Any (Auto)",
     EliteNames  = { "Diablo", "Deandre", "Urban" },
     Options     = { "Any (Auto)", "Diablo", "Deandre", "Urban" },
-    NpcCFrame   = CFrame.new(-5418.9, 313.7, -2824.9), -- Castle on the Sea Elite Hunter
+    NpcCFrame   = CFrame.new(-5418.9, 313.7, -2824.9),
 }
 
 -- ── Sea Event ────────────────────────────────────────────────

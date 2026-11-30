@@ -1,7 +1,7 @@
 -- ============================================================
 -- modules/raid.lua
 -- Features:  4) Auto Raid (Island 1 -> 5 progression) [Priority 2]
---            5) Auto Buy Raid Chip (selectable raid)
+--            5) Auto Buy Raid Chip (selectable raid + fruit trade fallback)
 -- ============================================================
 
 local Config    = getgenv().BF_REQUIRE("core/config.lua")
@@ -17,6 +17,7 @@ local LP        = Players.LocalPlayer
 
 local Raid = {}
 Raid._currentIsland = 1
+Raid._lastChipTry   = 0
 
 local function hasMicrochip()
     local char = LP.Character
@@ -24,13 +25,111 @@ local function hasMicrochip()
     for _, container in ipairs({ char, bp }) do
         if container then
             for _, item in ipairs(container:GetChildren()) do
-                if item:IsA("Tool") and item.Name:find("Microchip") then
-                    return true
+                if item:IsA("Tool") then
+                    local n = item.Name:lower()
+                    if n:find("special microchip", 1, true) or n:find("microchip", 1, true) then
+                        return true
+                    end
                 end
             end
         end
     end
     return false
+end
+
+local function findCheapFruitTool()
+    local char = LP.Character
+    local bp   = LP:FindFirstChild("Backpack")
+    for _, container in ipairs({ char, bp }) do
+        if container then
+            for _, item in ipairs(container:GetChildren()) do
+                if item:IsA("Tool") then
+                    local itemLower = item.Name:lower()
+                    for _, fruitKey in ipairs(Config.Raid.CheapFruits) do
+                        local base = fruitKey:match("^([^%-]+)") or fruitKey
+                        if itemLower:find(base:lower(), 1, true) and (itemLower:find("fruit", 1, true) or item:FindFirstChild("Fruit")) then
+                            return item
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return nil
+end
+
+local function loadCheapFruitFromInventory()
+    local inv, err = Adapter.getInventory()
+    if type(inv) ~= "table" then
+        -- Fallback: directly try LoadFruit on cheap fruits in ascending cost order
+        for _, fruitName in ipairs(Config.Raid.CheapFruits) do
+            Adapter.loadFruit(fruitName)
+            task.wait(0.25)
+            local tool = findCheapFruitTool()
+            if tool then return tool end
+        end
+        return nil
+    end
+
+    local owned = {}
+    for _, entry in ipairs(inv) do
+        if type(entry) == "table" and entry.Name then
+            owned[entry.Name] = true
+        end
+    end
+
+    for _, fruitName in ipairs(Config.Raid.CheapFruits) do
+        if owned[fruitName] then
+            Adapter.loadFruit(fruitName)
+            task.wait(0.25)
+            local tool = findCheapFruitTool()
+            if tool then return tool end
+        end
+    end
+    return nil
+end
+
+-- ── Chip Purchase Routine (Beli first, optional cheap-fruit trade fallback) ─
+function Raid.ensureChip()
+    if Adapter.getSea() < 2 then
+        return false
+    end
+    if hasMicrochip() then
+        return true
+    end
+
+    local now = tick()
+    if (now - Raid._lastChipTry) < 2.0 then
+        return false
+    end
+    Raid._lastChipTry = now
+
+    local raidName = Config.Raid.SelectedRaid or "Flame"
+
+    -- 1) Primary Beli chip purchase
+    Adapter.buyRaidChip(raidName)
+    task.wait(0.2)
+    if hasMicrochip() then
+        return true
+    end
+
+    -- 2) Optional fallback: trade a cheap fruit if Beli purchase is on cooldown
+    if Config.Raid.TradeFruitForChip then
+        local fruitTool = findCheapFruitTool() or loadCheapFruitFromInventory()
+        if fruitTool and LP.Character then
+            local hum = LP.Character:FindFirstChildOfClass("Humanoid")
+            if hum and fruitTool.Parent ~= LP.Character then
+                pcall(function()
+                    hum:EquipTool(fruitTool)
+                end)
+                task.wait(0.25)
+            end
+            Adapter.buyRaidChip(raidName)
+            task.wait(0.2)
+        end
+    end
+
+    return hasMicrochip()
 end
 
 local function getLocationsFolder()
@@ -39,8 +138,8 @@ local function getLocationsFolder()
 end
 
 local function isInRaid()
-    local pg = LP:FindFirstChild("PlayerGui")
-    local main = pg and pg:FindFirstChild("Main")
+    local pg    = LP:FindFirstChild("PlayerGui")
+    local main  = pg and pg:FindFirstChild("Main")
     local timer = main and main:FindFirstChild("Timer")
     if timer and timer.Visible then
         return true
@@ -59,7 +158,6 @@ end
 local function getActiveIslandPart()
     local locs = getLocationsFolder()
     if not locs then return nil end
-    -- Prefer highest spawned island (1 -> 5 progression)
     for i = 5, 1, -1 do
         local isl = locs:FindFirstChild("Island " .. i)
         if isl then
@@ -78,8 +176,25 @@ local function getLabEntrancePos()
     return Config.Raid.LabEntrance.Sea2
 end
 
--- ── Non-blocking Priority 2 Step ─────────────────────────────
+-- ── Standalone Auto Buy Chip (Priority 2 when AutoRaid is OFF) ─
+local function autoBuyChipCanRun()
+    if not Config.Features.AutoBuyChip then return false end
+    if Config.Features.AutoRaid then return false end
+    if Adapter.getSea() < 2 then return false end
+    if hasMicrochip() then return false end
+    return (tick() - Raid._lastChipTry) >= 2.0
+end
+
+local function autoBuyChipStep()
+    Raid.ensureChip()
+end
+
+Scheduler.register(2, "AutoBuyChip", autoBuyChipStep, autoBuyChipCanRun)
+
+-- ── Priority 2: Auto Raid (Island 1 -> 5) ────────────────────
 local function raidStep()
+    if Adapter.getSea() < 2 then return end
+
     local char = LP.Character
     local hrp  = char and char:FindFirstChild("HumanoidRootPart")
     if not hrp then return end
@@ -87,9 +202,8 @@ local function raidStep()
     if not isInRaid() then
         Raid._currentIsland = 1
 
-        -- Companion feature: Auto Buy Raid Chip
         if Config.Features.AutoBuyChip and not hasMicrochip() then
-            Adapter.buyRaidChip(Config.Raid.SelectedRaid)
+            Raid.ensureChip()
         end
 
         local labPos = getLabEntrancePos()
@@ -99,11 +213,12 @@ local function raidStep()
         end
 
         Movement.cancel()
-        Adapter.startRaid()
+        if hasMicrochip() then
+            Adapter.startRaid()
+        end
         return
     end
 
-    -- Inside raid: attack nearby mobs first
     local allEnemies = Cache.enemiesByName("")
     local bestEnemy  = Cache.closestEnemy(hrp.Position, 1200)
     if bestEnemy then
@@ -111,7 +226,6 @@ local function raidStep()
         return
     end
 
-    -- No enemies nearby: advance to current/next island (Island 1 -> 5)
     if Config.Raid.AutoNextIsland then
         local isl = getActiveIslandPart()
         if isl and isl:IsA("BasePart") then

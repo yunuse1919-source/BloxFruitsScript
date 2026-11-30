@@ -48,6 +48,42 @@ local PORTALS = {
     },
 }
 
+-- ── Weapon Classification Tables (Turkish/localized fallback) ─
+local TOOLTIP_ALIASES = {
+    ["melee"]      = { "melee", "yakın dövüş", "yakin dovus", "combat" },
+    ["sword"]      = { "sword", "kılıç", "kilic" },
+    ["blox fruit"] = { "blox fruit", "bloxfruit", "blox meyvesi", "fruit", "meyve" },
+}
+
+local KNOWN_MELEE = {
+    "combat", "black leg", "electro", "fishman karate", "water kung fu",
+    "dragon breath", "dragon talon", "superhuman", "death step",
+    "electric claw", "sharkman karate", "godhuman", "sanguine art",
+}
+
+local KNOWN_SWORD = {
+    "katana", "cutlass", "dual katana", "triple katana", "iron mace",
+    "shark saw", "pipe", "wardens sword", "trident", "bisento", "pole",
+    "saber", "rengoku", "shisui", "saddi", "wando", "true triple katana",
+    "buddy sword", "canvander", "cavander", "dark blade", "midnight blade",
+    "yama", "tushita", "cursed dual katana", "hallow scythe", "spikey trident",
+    "twin hooks", "gravity cane", "dragon trident", "fox lamp", "shark anchor",
+    "koko", "jitte", "soul cane",
+}
+
+local NON_COMBAT_TOOLS = {
+    ["special microchip"] = true,
+    ["fist of darkness"]  = true,
+    ["god's chalice"]     = true,
+    ["sweet chalice"]     = true,
+    ["hellfire torch"]    = true,
+    ["hallow essence"]    = true,
+    ["fire essence"]      = true,
+    ["relic"]             = true,
+    ["torch"]             = true,
+    ["cup"]               = true,
+}
+
 -- ── Lazy Remote Resolvers ────────────────────────────────────
 local _commF
 local function getCommF()
@@ -69,7 +105,7 @@ local function getNetRemotes()
         return _regAttack, _regHit
     end
     local modules = ReplicatedStorage:FindFirstChild("Modules")
-    local net = modules and modules:FindFirstChild("Net")
+    local net     = modules and modules:FindFirstChild("Net")
     if net then
         _regAttack = net:FindFirstChild("RE/RegisterAttack")
         _regHit    = net:FindFirstChild("RE/RegisterHit")
@@ -91,7 +127,6 @@ local function markFired(bucket)
     _buckets[bucket] = tick()
 end
 
--- Separate fast-attack cooldown check
 local _lastAttack = 0
 local function canAttack()
     return (tick() - _lastAttack) >= Config.Adapter.AttackCooldown
@@ -117,6 +152,19 @@ function Adapter.invoke(bucket, cooldown, ...)
     return nil, res
 end
 
+-- ── Sea Travel Helper ────────────────────────────────────────
+function Adapter.travelSea(targetSea)
+    local seaNum = tonumber(targetSea)
+    if seaNum == 1 then
+        return Adapter.invoke("travel_sea", 1.5, "TravelMain")
+    elseif seaNum == 2 then
+        return Adapter.invoke("travel_sea", 1.5, "TravelDressrosa")
+    elseif seaNum == 3 then
+        return Adapter.invoke("travel_sea", 1.5, "TravelZou")
+    end
+    return nil, "invalid_sea"
+end
+
 -- ── Quest Helpers ────────────────────────────────────────────
 function Adapter.acceptQuest(questId, questIndex)
     return Adapter.invoke("quest_accept", 0.6, "StartQuest", questId, questIndex or 1)
@@ -130,15 +178,22 @@ function Adapter.getEliteQuest()
     return Adapter.invoke("elite_quest", 2.0, "EliteHunter")
 end
 
--- ── Fruit Helpers ────────────────────────────────────────────
+-- ── Fruit & Inventory Helpers ────────────────────────────────
+function Adapter.getInventory()
+    return Adapter.invoke("get_inventory", 1.5, "getInventory")
+end
+
+function Adapter.loadFruit(fruitName)
+    return Adapter.invoke("load_fruit", 0.8, "LoadFruit", fruitName)
+end
+
 function Adapter.storeFruit(fruitName, toolInstance)
     if fruitName and toolInstance then
         return Adapter.invoke("store_fruit", 0.8, "StoreFruit", fruitName, toolInstance)
     end
     local char = LP.Character
     local bp   = LP:FindFirstChild("Backpack")
-    local containers = { char, bp }
-    for _, container in ipairs(containers) do
+    for _, container in ipairs({ char, bp }) do
         if container then
             for _, item in ipairs(container:GetChildren()) do
                 if item:IsA("Tool") and (item.Name:find("Fruit") or item:FindFirstChild("Fruit")) then
@@ -157,11 +212,11 @@ end
 
 -- ── Raid Helpers ─────────────────────────────────────────────
 function Adapter.buyRaidChip(raidName)
-    return Adapter.invoke("buy_chip_" .. tostring(raidName), 1.5, "RaidsNpc", "Select", raidName)
+    return Adapter.invoke("buy_chip", 0.6, "RaidsNpc", "Select", raidName)
 end
 
 function Adapter.startRaid()
-    return Adapter.invoke("start_raid", 1.5, "RaidsNpc", "Start")
+    return Adapter.invoke("start_raid", 1.0, "RaidsNpc", "Start")
 end
 
 -- ── Portal Helper ────────────────────────────────────────────
@@ -216,61 +271,116 @@ function Adapter.enableBuso()
     return err == nil
 end
 
+local function matchesToolCategory(tool, wantKey)
+    local tip  = tostring(tool.ToolTip or ""):lower()
+    local name = tostring(tool.Name or ""):lower()
+
+    if NON_COMBAT_TOOLS[name] then
+        return false
+    end
+
+    -- 1) ToolTip match (English + Turkish aliases)
+    local aliases = TOOLTIP_ALIASES[wantKey]
+    if aliases then
+        for _, alias in ipairs(aliases) do
+            if tip:find(alias, 1, true) then
+                return true
+            end
+        end
+    end
+
+    -- 2) Known tool name match (works regardless of client language)
+    if wantKey == "melee" then
+        for _, kw in ipairs(KNOWN_MELEE) do
+            if name:find(kw, 1, true) then return true end
+        end
+    elseif wantKey == "sword" then
+        for _, kw in ipairs(KNOWN_SWORD) do
+            if name:find(kw, 1, true) then return true end
+        end
+    elseif wantKey == "blox fruit" then
+        if tool:FindFirstChild("Fruit") or name:find("fruit", 1, true) then
+            return true
+        end
+    end
+
+    return false
+end
+
+local function isCombatFallbackTool(tool)
+    if not tool:IsA("Tool") then return false end
+    local name = tostring(tool.Name or ""):lower()
+    if NON_COMBAT_TOOLS[name] then return false end
+    -- Skip unstored raw dropped fruits unless explicitly requested
+    if name:find("fruit", 1, true) and tool:FindFirstChild("Handle") and not tool:FindFirstChild("EatRemote") then
+        return true
+    end
+    return not name:find("fruit", 1, true)
+end
+
 function Adapter.equipWeapon(weaponType)
     local char = LP.Character
     if not char then return false end
     local hum = char:FindFirstChildOfClass("Humanoid")
     if not hum then return false end
 
-    local want = (weaponType == "BloxFruit") and "Blox Fruit" or weaponType
+    local wantKey = tostring(weaponType or "Melee"):lower()
+    if wantKey == "bloxfruit" then wantKey = "blox fruit" end
 
-    -- Check already equipped
+    -- 1) Already equipped matching tool
     for _, item in ipairs(char:GetChildren()) do
-        if item:IsA("Tool") and (item.ToolTip == want or item.ToolTip == weaponType) then
+        if item:IsA("Tool") and matchesToolCategory(item, wantKey) then
             return true
         end
     end
 
-    -- Check backpack
     local bp = LP:FindFirstChild("Backpack")
     if not bp then return false end
+
+    -- 2) Exact category match in Backpack
     for _, item in ipairs(bp:GetChildren()) do
-        if item:IsA("Tool") and (item.ToolTip == want or item.ToolTip == weaponType) then
+        if item:IsA("Tool") and matchesToolCategory(item, wantKey) then
             pcall(function()
                 hum:EquipTool(item)
             end)
             return true
         end
     end
+
+    -- 3) Fallback if ToolTip is localized and name is unfamiliar
+    if char:FindFirstChildOfClass("Tool") then
+        return true
+    end
+    for _, item in ipairs(bp:GetChildren()) do
+        if isCombatFallbackTool(item) then
+            pcall(function()
+                hum:EquipTool(item)
+            end)
+            return true
+        end
+    end
+
     return false
 end
 
-function Adapter.sendAttack(mobHRP, extraTargets)
+function Adapter.sendAttack(primaryHRP, hitTargets)
     if not canAttack() then return false, "throttled" end
     _lastAttack = tick()
 
     local regAtk, regHit = getNetRemotes()
-    if regAtk and regHit and mobHRP and mobHRP.Parent then
-        local hitList = {}
-        if type(extraTargets) == "table" then
-            for _, model in ipairs(extraTargets) do
-                local hrp = model:FindFirstChild("HumanoidRootPart")
-                if hrp then
-                    table.insert(hitList, { model, hrp })
-                end
-            end
-        end
-        if #hitList == 0 and mobHRP.Parent then
-            table.insert(hitList, { mobHRP.Parent, mobHRP })
-        end
+    if regAtk and regHit and primaryHRP and primaryHRP.Parent then
+        local targets = (type(hitTargets) == "table" and #hitTargets > 0)
+            and hitTargets
+            or { { primaryHRP.Parent, primaryHRP } }
+
         local ok = pcall(function()
-            regAtk:FireServer(0.4)
-            regHit:FireServer(mobHRP, hitList)
+            regAtk:FireServer(0)
+            regHit:FireServer(primaryHRP, targets)
         end)
         if ok then return true, nil end
     end
 
-    -- Fallback: activate equipped tool / VirtualUser click
+    -- Fallback: activate equipped tool directly or click VirtualUser
     local ok = pcall(function()
         local char = LP.Character
         local tool = char and char:FindFirstChildOfClass("Tool")

@@ -6,6 +6,7 @@
 -- ============================================================
 
 local Config    = getgenv().BF_REQUIRE("core/config.lua")
+local Adapter   = getgenv().BF_REQUIRE("core/adapter.lua")
 local Cache     = getgenv().BF_REQUIRE("core/cache.lua")
 local Combat    = getgenv().BF_REQUIRE("core/combat.lua")
 local Movement  = getgenv().BF_REQUIRE("core/movement.lua")
@@ -37,7 +38,6 @@ local function findTarget(pos)
     for _, pattern in ipairs(def.patterns) do
         local cand, dist = Cache.closestEnemy(pos, 3500, pattern)
         if cand and dist < bestDist then
-            -- Ensure "Shark" does not accidentally match "Terrorshark" unless selected
             if Config.Sea.Target ~= "Shark" or not cand.Name:lower():find("terror", 1, true) then
                 best, bestDist = cand, dist
             end
@@ -71,7 +71,6 @@ local function seaEventStep()
 
     local target = findTarget(hrp.Position)
     if not target then
-        -- Optional boat cruise assist if seated on a boat
         local boat = Cache.closestBoat(hrp.Position, 300)
         local hum  = char:FindFirstChildOfClass("Humanoid")
         if boat and hum and hum.SeatPart and hum.SeatPart:IsA("VehicleSeat") then
@@ -87,8 +86,6 @@ local function seaEventStep()
               or target.PrimaryPart
     if not tHRP then return end
 
-    -- SeaBeast / Terrorshark often lack standard HumanoidRootPart bring behavior:
-    -- hover safely above and engage with Combat
     local hoverPos = tHRP.Position + Vector3.new(0, Config.Sea.HoverHeight, 0)
     if (hrp.Position - hoverPos).Magnitude > 22 then
         Movement.flyTo(hoverPos)
@@ -102,8 +99,7 @@ local function seaEventStep()
 
     Combat.equipWeapon()
     Combat.checkBuso()
-    local Adapter = getgenv().BF_REQUIRE("core/adapter.lua")
-    Adapter.sendAttack(tHRP, { target })
+    Adapter.sendAttack(tHRP, { { target, tHRP } })
 end
 
 Scheduler.register(4, "AutoSeaEvent", seaEventStep, seaEventCanRun)

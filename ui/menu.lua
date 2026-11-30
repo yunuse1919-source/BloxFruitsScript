@@ -482,9 +482,33 @@ function Menu.build()
     addDropdown("Raid", "Select Raid", Config.Raid.List,
         function() return Config.Raid.SelectedRaid end,
         function(v) Config.Raid.SelectedRaid = v end)
+    addBoolRow("Raid", "Trade Cheap Fruit (Cooldown)",
+        function() return Config.Raid.TradeFruitForChip end,
+        function(v) Config.Raid.TradeFruitForChip = v end)
     addBoolRow("Raid", "Auto Next Island (1->5)",
         function() return Config.Raid.AutoNextIsland end,
         function(v) Config.Raid.AutoNextIsland = v end)
+
+    addSection("Raid", "Sea Travel")
+    local raidSeaStatus = mkLabel(tabPages["Raid"], "Current Sea: Sea " .. Adapter.getSea(),
+        UDim2.new(1, -4, 0, 20), UDim2.new(0, 2, 0, 0), CLR.ON, FONT_L, TS.Left, 5)
+    raidSeaStatus.LayoutOrder = nextOrder()
+
+    local travelRow = mkFrame(tabPages["Raid"], UDim2.new(1, -4, 0, 30), UDim2.new(0, 0, 0, 0), CLR.BG, 4)
+    travelRow.BackgroundTransparency = 1
+    travelRow.LayoutOrder            = nextOrder()
+
+    for seaNum = 1, 3 do
+        local btnW = 122
+        local xOff = (seaNum - 1) * (btnW + 8)
+        mkButton(travelRow, "Travel Sea " .. seaNum, UDim2.new(0, btnW, 0, 26), UDim2.new(0, xOff, 0, 2), function()
+            raidSeaStatus.Text       = "Current Sea: Sea " .. Adapter.getSea() .. " -> Traveling to Sea " .. seaNum .. "..."
+            raidSeaStatus.TextColor3 = CLR.ACCENT
+            task.spawn(function()
+                Adapter.travelSea(seaNum)
+            end)
+        end, 5)
+    end
 
     -- ════════════════════════════════
     -- TAB: Sea (Selectable Sea Event Targets)

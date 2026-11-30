@@ -24,6 +24,14 @@ local function track(conn)
     return conn
 end
 
+-- ── Name Normalization (strips [Lv. ...] / [Sv. ...] tags) ────
+function Cache.normalizeName(name)
+    if type(name) ~= "string" then return "" end
+    local stripped = name:gsub("%b[]", "")
+    stripped = stripped:gsub("^%s+", ""):gsub("%s+$", "")
+    return stripped
+end
+
 -- ── Generic Folder Watcher ───────────────────────────────────
 local function watchFolder(folderName, filter)
     local set = {}
@@ -156,20 +164,54 @@ local function isAliveEnemy(model)
     return hum ~= nil and hum.Health > 0 and hrp ~= nil
 end
 
+local function matchesEnemyName(modelName, filterLower)
+    if not filterLower or filterLower == "" then return true end
+    local clean = Cache.normalizeName(modelName):lower()
+    if clean == filterLower then return true end
+    return clean:find(filterLower, 1, true) ~= nil
+        or modelName:lower():find(filterLower, 1, true) ~= nil
+end
+
+-- Sync any late-streamed Workspace.Enemies children missed before watcher bound
+local function syncFallbackEnemies()
+    local folder = Workspace:FindFirstChild("Enemies")
+    if not folder then return end
+    for _, child in ipairs(folder:GetChildren()) do
+        if child:IsA("Model") and not Cache.Enemies[child] then
+            Cache.Enemies[child] = true
+        end
+    end
+end
+
 function Cache.closestEnemy(pos, maxDist, nameFilter)
     local best, bestDist = nil, maxDist or math.huge
-    local lf = nameFilter and nameFilter:lower() or nil
-    for model in pairs(Cache.Enemies) do
-        if isAliveEnemy(model) then
-            if not lf or model.Name:lower():find(lf, 1, true) then
-                local hrp = model:FindFirstChild("HumanoidRootPart")
-                local d = (hrp.Position - pos).Magnitude
-                if d < bestDist then
-                    bestDist = d
-                    best = model
+    local lf = (nameFilter and nameFilter ~= "") and Cache.normalizeName(nameFilter):lower() or nil
+    local exactFound = false
+
+    local function scanSet()
+        for model in pairs(Cache.Enemies) do
+            if isAliveEnemy(model) and matchesEnemyName(model.Name, lf) then
+                local hrp   = model:FindFirstChild("HumanoidRootPart")
+                local d     = (hrp.Position - pos).Magnitude
+                local clean = Cache.normalizeName(model.Name):lower()
+                local isExact = (lf == nil) or (clean == lf)
+
+                if isExact and not exactFound then
+                    if d <= (maxDist or math.huge) then
+                        exactFound = true
+                        best, bestDist = model, d
+                    end
+                elseif (isExact or not exactFound) and d < bestDist then
+                    best, bestDist = model, d
                 end
             end
         end
+    end
+
+    scanSet()
+    if not best then
+        syncFallbackEnemies()
+        scanSet()
     end
     return best, bestDist
 end
@@ -211,23 +253,34 @@ end
 
 function Cache.enemiesByName(nameFilter)
     local results = {}
-    local lf = (nameFilter and nameFilter ~= "") and nameFilter:lower() or nil
-    for model in pairs(Cache.Enemies) do
-        if isAliveEnemy(model) then
-            if not lf or model.Name:lower():find(lf, 1, true) then
+    local lf = (nameFilter and nameFilter ~= "") and Cache.normalizeName(nameFilter):lower() or nil
+
+    local function collect()
+        for model in pairs(Cache.Enemies) do
+            if isAliveEnemy(model) and matchesEnemyName(model.Name, lf) then
                 table.insert(results, model)
             end
         end
+    end
+
+    collect()
+    if #results == 0 then
+        syncFallbackEnemies()
+        collect()
     end
     return results
 end
 
 function Cache.getUniqueEnemyNames()
+    syncFallbackEnemies()
     local seen, names = {}, {}
     for model in pairs(Cache.Enemies) do
-        if isAliveEnemy(model) and not seen[model.Name] then
-            seen[model.Name] = true
-            table.insert(names, model.Name)
+        if isAliveEnemy(model) then
+            local clean = Cache.normalizeName(model.Name)
+            if clean ~= "" and not seen[clean] then
+                seen[clean] = true
+                table.insert(names, clean)
+            end
         end
     end
     table.sort(names)

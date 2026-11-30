@@ -13,8 +13,9 @@ local Movement  = getgenv().BF_REQUIRE("core/movement.lua")
 local Scheduler = getgenv().BF_REQUIRE("core/scheduler.lua")
 local Quests    = getgenv().BF_REQUIRE("data/quests.lua")
 
-local Players = game:GetService("Players")
-local LP      = Players.LocalPlayer
+local Players   = game:GetService("Players")
+local Workspace = game:GetService("Workspace")
+local LP        = Players.LocalPlayer
 
 local Farm = {}
 
@@ -25,7 +26,7 @@ local function getPlayerLevel()
     if lv and tonumber(lv.Value) then
         return tonumber(lv.Value)
     end
-    local ls = LP:FindFirstChild("leaderstats")
+    local ls  = LP:FindFirstChild("leaderstats")
     local lsv = ls and (ls:FindFirstChild("Level") or ls:FindFirstChild("Lv"))
     if lsv and tonumber(lsv.Value) then
         return tonumber(lsv.Value)
@@ -33,17 +34,54 @@ local function getPlayerLevel()
     return 1
 end
 
-local function getQuestUIState()
+-- Language-independent quest check (works on Turkish / English / any locale).
+-- Never checks English QuestTitle.Text to decide whether to abandon or fight.
+local function isQuestActive()
     local pg   = LP:FindFirstChild("PlayerGui")
     local main = pg and pg:FindFirstChild("Main")
     local qf   = main and main:FindFirstChild("Quest")
-    if not qf or not qf.Visible then
-        return false, ""
+    return qf ~= nil and qf.Visible == true
+end
+
+local function isAliveEnemy(model)
+    if not model or not model.Parent then return false end
+    local hum = model:FindFirstChildOfClass("Humanoid")
+    local hrp = model:FindFirstChild("HumanoidRootPart")
+    return hum ~= nil and hum.Health > 0 and hrp ~= nil
+end
+
+-- Strip "[Lv. 123]" / "[Sv. 123]" prefix and match Workspace.Enemies English names
+local function findMatchingEnemies(pos, targetName)
+    local matches = Cache.enemiesByName(targetName)
+    local best    = Cache.closestEnemy(pos, nil, targetName)
+
+    if best then
+        return best, matches
     end
-    local cont = qf:FindFirstChild("Container")
-    local title = cont and cont:FindFirstChild("QuestTitle")
-    local lbl   = title and title:FindFirstChild("Title")
-    return true, lbl and tostring(lbl.Text) or ""
+
+    -- Fallback direct scan of Workspace.Enemies:GetChildren() in case of NPCStreaming
+    local folder = Workspace:FindFirstChild("Enemies")
+    if not folder then return nil, {} end
+
+    local wantLower = Cache.normalizeName(targetName):lower()
+    local bestDist  = math.huge
+    for _, child in ipairs(folder:GetChildren()) do
+        if child:IsA("Model") and isAliveEnemy(child) then
+            local clean = Cache.normalizeName(child.Name):lower()
+            if clean == wantLower or clean:find(wantLower, 1, true) then
+                Cache.Enemies[child] = true
+                table.insert(matches, child)
+                local eHRP = child:FindFirstChild("HumanoidRootPart")
+                local d    = (eHRP.Position - pos).Magnitude
+                if d < bestDist then
+                    bestDist = d
+                    best     = child
+                end
+            end
+        end
+    end
+
+    return best, matches
 end
 
 -- ── 7) AUTO ELITE HUNTER (Priority 3) ────────────────────────
@@ -54,11 +92,12 @@ local function findActiveElite()
 
     local selected = Config.Elite.Target
     if selected and selected ~= "Any (Auto)" then
-        return Cache.closestEnemy(hrp.Position, nil, selected)
+        local match = findMatchingEnemies(hrp.Position, selected)
+        return match
     end
 
     for _, name in ipairs(Config.Elite.EliteNames) do
-        local match = Cache.closestEnemy(hrp.Position, nil, name)
+        local match = findMatchingEnemies(hrp.Position, name)
         if match then return match end
     end
     return nil
@@ -66,7 +105,6 @@ end
 
 local function eliteCanRun()
     if not Config.Features.AutoEliteHunter then return false end
-    -- Yield to lower tasks (e.g. LevelFarm) if no elite is currently spawned
     if findActiveElite() ~= nil then
         return true
     end
@@ -90,7 +128,6 @@ local function eliteHunterStep()
         return
     end
 
-    -- Wait near Elite Hunter NPC when no lower-priority task is active
     local npcPos = Config.Elite.NpcCFrame.Position + Vector3.new(0, 6, 0)
     if (hrp.Position - npcPos).Magnitude > 25 then
         Movement.flyTo(npcPos)
@@ -110,8 +147,7 @@ local function mobBossStep()
     local targetName = Config.MobBoss.Target
     if not targetName or targetName == "" then return end
 
-    local matches = Cache.enemiesByName(targetName)
-    local best    = Cache.closestEnemy(hrp.Position, nil, targetName)
+    local best, matches = findMatchingEnemies(hrp.Position, targetName)
     if best then
         Combat.engageTarget(best, matches)
     else
@@ -134,36 +170,28 @@ local function levelFarmStep()
     local q     = Quests.getQuestForLevel(level, sea)
     if not q then return end
 
-    if Config.Farm.AutoQuest then
-        local active, titleText = getQuestUIState()
-        if active and titleText ~= "" and not titleText:lower():find(q.MobName:lower(), 1, true) then
-            Adapter.abandonQuest()
+    -- Accept quest if QuestFrame is not visible (language-safe)
+    if Config.Farm.AutoQuest and not isQuestActive() then
+        local qPos = q.QuestCFrame.Position + Vector3.new(0, 5, 0)
+        if (hrp.Position - qPos).Magnitude > 18 then
+            Movement.flyTo(qPos)
             return
         end
-
-        if not active then
-            local qPos = q.QuestCFrame.Position + Vector3.new(0, 5, 0)
-            if (hrp.Position - qPos).Magnitude > 18 then
-                Movement.flyTo(qPos)
-                return
-            end
-            Movement.cancel()
-            Adapter.acceptQuest(q.QuestId, q.QuestIndex or 1)
-            return
-        end
+        Movement.cancel()
+        Adapter.acceptQuest(q.QuestId, q.QuestIndex or 1)
+        return
     end
 
-    local matches = Cache.enemiesByName(q.MobName)
-    local best    = Cache.closestEnemy(hrp.Position, nil, q.MobName)
-
+    -- Quest active (or AutoQuest off): search matching enemies by English model name
+    local best, matches = findMatchingEnemies(hrp.Position, q.MobName)
     if best then
         Combat.engageTarget(best, matches)
         return
     end
 
-    -- Travel to mob spawn spot while waiting for respawn
-    local spawnPos = q.MobCFrame.Position + Vector3.new(0, 18, 0)
-    if (hrp.Position - spawnPos).Magnitude > 22 then
+    -- No matching enemy streamed yet: fly to MobCFrame + 15 studs so NPCStreaming loads them
+    local spawnPos = q.MobCFrame.Position + Vector3.new(0, 15, 0)
+    if (hrp.Position - spawnPos).Magnitude > 16 then
         Movement.flyTo(spawnPos)
     else
         Movement.cancel()
