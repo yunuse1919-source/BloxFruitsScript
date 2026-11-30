@@ -1,133 +1,121 @@
 -- ============================================================
 -- core/config.lua  –  BloxFruits Script · Settings & Toggles
 -- ============================================================
--- All runtime state lives here so every module shares one table.
--- Do NOT require any Roblox service directly from this file.
+-- Pure configuration table. Zero Roblox service calls on load.
 -- ============================================================
 
 local Config = {}
 
--- ── Feature Toggles ─────────────────────────────────────────
+-- ── Feature Toggles (strictly the 9 requested features) ──────
 Config.Features = {
-    FruitSniper     = false,  -- Background service: auto-notify/teleport to spawned fruits
-    AutoGrabFruit   = false,  -- Priority 1: grab + optionally store fruits
-    AutoRaid        = false,  -- Priority 2: auto clear raids Island 1-5
-    AutoBuyChip     = false,  -- Companion to AutoRaid: buy chip before entering
-    AutoEliteHunter = false,  -- Priority 3: hunt Elite bosses
-    AutoSeaEvent    = false,  -- Priority 4: sea beast / ship events
-    BerryFarm       = false,  -- Priority 5: auto collect berry bushes
-    AutoMobBoss     = false,  -- Priority 6: mob/boss farming with live selectable target
-    AutoLevelFarm   = false,  -- Priority 7: quest-based level farming
+    FruitSniper     = false,  -- Background service (non-blocking)
+    AutoGrabFruit   = false,  -- Priority 1
+    AutoRaid        = false,  -- Priority 2
+    AutoBuyChip     = false,  -- Companion to AutoRaid
+    AutoEliteHunter = false,  -- Priority 3
+    AutoSeaEvent    = false,  -- Priority 4
+    BerryFarm       = false,  -- Priority 5
+    AutoMobBoss     = false,  -- Priority 6
+    AutoLevelFarm   = false,  -- Priority 7
 }
 
 -- ── Movement ─────────────────────────────────────────────────
 Config.Movement = {
-    FlightSpeed      = 275,   -- studs/sec  (safe range 260-295)
-    FlightSpeedMax   = 295,
-    NoclipEnabled    = true,
-    PortalThreshold  = 1500,  -- studs: use CommF_ portal if distance > this in Sea2/3
-    PortalCooldown   = 6,     -- seconds between portal invokes
+    FlightSpeed     = 275,    -- studs/sec (clamped 260-295)
+    FlightSpeedMin  = 260,
+    FlightSpeedMax  = 295,
+    NoclipEnabled   = true,
+    PortalThreshold = 1500,   -- studs
+    PortalCooldown  = 6,      -- seconds
 }
 
 -- ── Combat ───────────────────────────────────────────────────
 Config.Combat = {
-    AttackMin        = 0.12,  -- seconds (jitter floor)
-    AttackMax        = 0.16,  -- seconds (jitter ceil)
-    WeaponType       = "Melee", -- "Melee" | "Sword" | "BloxFruit"
-    AutoBuso         = true,
-    BringMob         = true,
-    BringMobRange    = 250,   -- studs
-    AttackRange      = 20,    -- studs from HRP
+    AttackMin     = 0.12,     -- seconds (jitter floor)
+    AttackMax     = 0.16,     -- seconds (jitter ceil)
+    WeaponType    = "Melee",  -- "Melee" | "Sword" | "Blox Fruit"
+    AutoBuso      = true,
+    BringMob      = true,
+    BringMobRange = 250,      -- studs
+    AttackRange   = 20,       -- studs
+    AttackOffset  = Vector3.new(0, 14, 0),
 }
 
--- ── Fruit Sniper / Grab ───────────────────────────────────────
+-- ── Fruit Sniper / Auto Grab ─────────────────────────────────
 Config.Fruit = {
-    AutoStore        = true,
-    SniperList       = {},    -- ["Leopard"] = true, etc.  populated by UI
-    GrabAll          = false,
-    GrabList         = {},
+    AutoStore  = true,
+    GrabAll    = true,
+    SniperList = {
+        ["Kitsune"]  = true,
+        ["Dragon"]   = true,
+        ["Leopard"]  = true,
+        ["Dough"]    = true,
+        ["Venom"]    = true,
+        ["Spirit"]   = true,
+        ["Control"]  = true,
+        ["T-Rex"]    = true,
+        ["Mammoth"]  = true,
+    },
+    GrabList   = {},
 }
 
 -- ── Berry Farm ───────────────────────────────────────────────
 Config.Berry = {
-    CollectRadius    = 40,
+    CollectRadius = 40,
+    RespawnWait   = 62,
 }
 
 -- ── Raid ─────────────────────────────────────────────────────
 Config.Raid = {
-    SelectedRaid     = "Flame",  -- name used to find NPC / chip
-    ChipCost         = 100,      -- beli; adapter checks inventory first
-    AutoNextIsland   = true,
-    -- Known raid entrance NPCs (CommF_ portal names fed by adapter)
-    RaidNPCs = {
-        ["Flame"]   = Vector3.new(914,  127, 1495),
-        ["Ice"]     = Vector3.new(-1300, 127, 390),
-        ["Sand"]    = Vector3.new(-5200, 125, -790),
-        ["Dark"]    = Vector3.new(-5500, 125, 150),
-        ["Light"]   = Vector3.new(-5050, 125, -1100),
-        ["Rubber"]  = Vector3.new(2070,  114, 3620),
-        ["Magma"]   = Vector3.new(950,   114, 4300),
-        ["Quake"]   = Vector3.new(2850,  127, 2975),
-        ["Buddha"]  = Vector3.new(100,   114, 5500),
-        ["Rumble"]  = Vector3.new(-2000, 114, 4950),
-        ["Phoenix"] = Vector3.new(-2850, 114, 4600),
-        ["Blizzard"]= Vector3.new(-3800, 127, 4800),
-        ["Gravity"] = Vector3.new(-3250, 114, 1120),
-        ["Dough"]   = Vector3.new(-4850, 114, 3100),
-        ["Shadow"]  = Vector3.new(-4500, 114, 1950),
-        ["Venom"]   = Vector3.new(-5400, 114, 2800),
-        ["Control"] = Vector3.new(-6250, 114, 1900),
-        ["Dragon"]  = Vector3.new(-7100, 114, 1900),
-        ["Spirit"]  = Vector3.new(-7900, 114, 1900),
-        ["Leopard"] = Vector3.new(-8700, 114, 1900),
-        ["Kitsune"] = Vector3.new(-9500, 114, 1900),
+    SelectedRaid   = "Flame",
+    AutoNextIsland = true,
+    List = {
+        "Flame", "Ice", "Quake", "Light", "Dark",
+        "Spider", "Rumble", "Magma", "Buddha", "Sand",
+        "Phoenix", "Dough",
+    },
+    -- Sea 2 Hot & Cold / Sea 3 Castle on the Sea Raid Lab centers
+    LabEntrance = {
+        Sea2 = Vector3.new(-6438.7, 250.6, -4501.5),
+        Sea3 = Vector3.new(-5057.1, 314.5, -2823.4),
     },
 }
 
 -- ── Auto Level Farm ──────────────────────────────────────────
 Config.Farm = {
-    AutoQuest        = true,
-    AbandonOnComplete= true,
-    QuestWaitTimeout = 15,   -- seconds to wait after accepting quest
+    AutoQuest         = true,
+    AbandonOnComplete = false,
+    QuestWaitTimeout  = 120,
 }
 
--- ── Elite Hunter ────────────────────────────────────────────
+-- ── Elite Hunter ─────────────────────────────────────────────
 Config.Elite = {
-    -- Elite bosses: name → CFrame; expanded in data/quests.lua
-    Target = "Darkbeard",
-    Targets = {
-        ["Darkbeard"]   = CFrame.new(2200, 50, 3800),
-        ["Rip_Indra"]   = CFrame.new(-3900, 50, 1600),
-        ["Dragon Fang"] = CFrame.new(-6000, 50, 2500),
-        ["Stone"]       = CFrame.new(-3200, 50, 300),
-        ["Lord of Destruction"] = CFrame.new(-2000, 50, 400),
-    },
+    Target      = "Any (Auto)",
+    EliteNames  = { "Diablo", "Deandre", "Urban" },
+    Options     = { "Any (Auto)", "Diablo", "Deandre", "Urban" },
+    NpcCFrame   = CFrame.new(-5418.9, 313.7, -2824.9), -- Castle on the Sea Elite Hunter
 }
 
 -- ── Sea Event ────────────────────────────────────────────────
 Config.Sea = {
-    Target = "SeaBeast",   -- "SeaBeast"|"Shark"|"Piranha"|"Terrorshark"|"Ship"|"HauntedShip"
-    AutoSwimOff = true,    -- disable swim while fighting sea targets
+    Target      = "SeaBeast",
+    Targets     = { "SeaBeast", "Shark", "Piranha", "Terrorshark", "Ship", "HauntedShip" },
+    AutoSwimOff = true,
+    HoverHeight = 28,
 }
 
 -- ── Mob/Boss Farm ────────────────────────────────────────────
 Config.MobBoss = {
-    Target = "Monkeys",   -- live-selectable from UI
-    UseEliteHunterQuest = false,
+    Target = "Bandit",
 }
 
 -- ── Adapter / Remote Safety ──────────────────────────────────
 Config.Adapter = {
-    GlobalCooldown   = 0.45,  -- minimum seconds between any CommF_ call
-    AttackCooldown   = 0.08,  -- separate fast-attack remote bucket
+    GlobalCooldown = 0.45,  -- minimum seconds between CommF_ calls
+    AttackCooldown = 0.08,  -- fast attack bucket floor
 }
 
--- ── Anti-AFK ────────────────────────────────────────────────
-Config.AntiAFK = {
-    Enabled = true,
-}
-
--- ── Sea Detection ────────────────────────────────────────────
+-- ── Sea Place IDs ────────────────────────────────────────────
 Config.SeaIDs = {
     Sea1 = 2753915549,
     Sea2 = 4442272183,

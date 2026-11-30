@@ -2,165 +2,186 @@
 -- loader.lua  –  BloxFruits Script Entry Point
 -- ============================================================
 -- Usage in executor:
---   loadstring(game:HttpGet("https://raw.githubusercontent.com/YOUR_USER/YOUR_REPO/main/loader.lua"))()
+--   loadstring(game:HttpGet("https://raw.githubusercontent.com/yunuse1919-source/BloxFruitSScript/main/loader.lua?t=" .. os.time()))()
 --
--- Re-execute safe: BF_CLEANUP() disconnects all old state before
--- rebuilding so stacking/double-loop issues never occur.
+-- Re-execute safe: getgenv().BF_CLEANUP() tears down every
+-- connection, thread, cache, and UI instance before reloading.
 -- ============================================================
 
--- ── Guard: prevent double-load race condition ─────────────────
-if getgenv().BF_LOADING then
+local genv = getgenv()
+
+if genv.BF_LOADING then
     warn("[BF] Already loading, please wait...")
     return
 end
-getgenv().BF_LOADING = true
+genv.BF_LOADING = true
 
--- ── Anti-AFK ─────────────────────────────────────────────────
--- Inject before anything else so we never get kicked during load.
-do
-    local VU  = game:GetService("VirtualUser")
-    local LP  = game:GetService("Players").LocalPlayer
-    LP.Idled:Connect(function()
-        VU:Button2Down(Vector2.new(0,0), workspace.CurrentCamera.CFrame)
-        task.wait(1)
-        VU:Button2Up(Vector2.new(0,0), workspace.CurrentCamera.CFrame)
-    end)
+-- Clean up any previous execution before resetting loader state
+if type(genv.BF_CLEANUP) == "function" then
+    pcall(genv.BF_CLEANUP)
+end
+genv.BF_LOADING = true
+
+local RAW_BASE = "https://raw.githubusercontent.com/yunuse1919-source/BloxFruitSScript/main/"
+
+genv.BF_MODULES     = {}
+genv.BF_CONNECTIONS = {}
+genv.BF_THREADS     = {}
+
+-- ── Shared Executor Module Loader ────────────────────────────
+genv.BF_REQUIRE = function(path)
+    local modules = genv.BF_MODULES
+    if modules[path] ~= nil then
+        return modules[path]
+    end
+
+    local url = RAW_BASE .. path .. "?t=" .. tostring(os.time())
+    local src = game:HttpGet(url, true)
+    if type(src) ~= "string" or #src == 0 then
+        error("[BF_REQUIRE] Empty HTTP response for: " .. tostring(path))
+    end
+
+    local chunk, compileErr = loadstring(src, "@" .. path)
+    if not chunk then
+        error("[BF_REQUIRE] Compile error in " .. tostring(path) .. ": " .. tostring(compileErr))
+    end
+
+    local mod = chunk()
+    if type(mod) ~= "table" then
+        error("[BF_REQUIRE] Module " .. tostring(path) .. " must return a table (got " .. type(mod) .. ")")
+    end
+
+    modules[path] = mod
+    return mod
 end
 
--- ── Cleanup previous session ─────────────────────────────────
-if getgenv().BF_CLEANUP then
-    pcall(getgenv().BF_CLEANUP)
-end
+-- ── Global Cleanup Function ──────────────────────────────────
+genv.BF_CLEANUP = function()
+    local modules = genv.BF_MODULES or {}
 
--- ── GitHub raw base URL ───────────────────────────────────────
--- Set this to your own fork's raw URL if you self-host.
-local RAW_BASE = "https://raw.githubusercontent.com/yunuse1919-source/BloxFruitsScript/main/"
-
--- ── Loader state (all tracked for cleanup) ───────────────────
-local _loadedModules   = {}  -- name → module table
-local _connections     = {}  -- RBXScriptConnections
-local _threads         = {}  -- task threads
-
--- ── Require helper using loadstring (executor context) ────────
--- Falls back to in-place script children if running in Studio.
-local function safeRequire(path)
-    -- In an executor, game:HttpGet fetches raw source; we eval it.
-    local src
-    if game:GetService("RunService"):IsStudio() then
-        -- Studio: attempt standard require via ModuleScript path
-        -- (Paste modules into ReplicatedStorage for studio testing)
-        warn("[BF] Studio mode: use ModuleScript hierarchy for", path)
-        return nil
+    local function safeDestroy(path)
+        local mod = modules[path]
+        if type(mod) == "table" and type(mod.destroy) == "function" then
+            pcall(mod.destroy)
+        end
     end
-    local ok, result = pcall(function()
-        src = game:HttpGet(RAW_BASE .. path, true)
-        return loadstring(src)()
-    end)
-    if not ok then
-        warn("[BF] Failed to load module:", path, "\n", result)
-        return nil
+
+    -- Tear down in reverse dependency order
+    safeDestroy("ui/menu.lua")
+    safeDestroy("core/scheduler.lua")
+    safeDestroy("core/combat.lua")
+    safeDestroy("core/movement.lua")
+    safeDestroy("core/cache.lua")
+
+    -- Disconnect all tracked RBXScriptConnections
+    if type(genv.BF_CONNECTIONS) == "table" then
+        for _, conn in ipairs(genv.BF_CONNECTIONS) do
+            pcall(function()
+                conn:Disconnect()
+            end)
+        end
+        table.clear(genv.BF_CONNECTIONS)
     end
-    return result
-end
 
--- ── Load order (dependencies first) ──────────────────────────
-local function loadAll()
-    -- Core
-    _loadedModules.config    = safeRequire("core/config.lua")
-    _loadedModules.adapter   = safeRequire("core/adapter.lua")
-    _loadedModules.cache     = safeRequire("core/cache.lua")
-    _loadedModules.movement  = safeRequire("core/movement.lua")
-    _loadedModules.combat    = safeRequire("core/combat.lua")
-    _loadedModules.scheduler = safeRequire("core/scheduler.lua")
-
-    -- Data
-    _loadedModules.quests    = safeRequire("data/quests.lua")
-
-    -- Feature modules (they self-register into scheduler on load)
-    _loadedModules.world     = safeRequire("modules/world.lua")
-    _loadedModules.raid      = safeRequire("modules/raid.lua")
-    _loadedModules.farm      = safeRequire("modules/farm.lua")
-    _loadedModules.sea       = safeRequire("modules/sea.lua")
-
-    -- UI (built last)
-    _loadedModules.menu      = safeRequire("ui/menu.lua")
-end
-
--- ── BF_CLEANUP ───────────────────────────────────────────────
-getgenv().BF_CLEANUP = function()
-    -- Stop scheduler loop
-    local sched = _loadedModules.scheduler
-    if sched and sched.destroy then pcall(sched.destroy) end
-
-    -- Stop movement/combat
-    local mov = _loadedModules.movement
-    if mov and mov.destroy then pcall(mov.destroy) end
-    local cbt = _loadedModules.combat
-    if cbt and cbt.destroy then pcall(cbt.destroy) end
-
-    -- Clear entity caches
-    local cache = _loadedModules.cache
-    if cache and cache.destroy then pcall(cache.destroy) end
-
-    -- Destroy UI
-    local menu = _loadedModules.menu
-    if menu and menu.destroy then pcall(menu.destroy) end
-
-    -- Disconnect all tracked connections
-    for _, c in ipairs(_connections) do
-        pcall(function() c:Disconnect() end)
+    -- Cancel all tracked spawned threads
+    if type(genv.BF_THREADS) == "table" then
+        for _, thread in ipairs(genv.BF_THREADS) do
+            pcall(task.cancel, thread)
+        end
+        table.clear(genv.BF_THREADS)
     end
-    table.clear(_connections)
 
-    -- Cancel all spawned threads
-    for _, t in ipairs(_threads) do
-        pcall(task.cancel, t)
-    end
-    table.clear(_threads)
-
-    -- Restore 3D rendering (if disabled by any module)
+    -- Restore 3D rendering cleanly
     pcall(function()
-        if settings and settings().Rendering then
-            settings().Rendering.QualityLevel = Enum.QualityLevel.Automatic
+        game:GetService("RunService"):Set3dRenderingEnabled(true)
+    end)
+
+    -- Extra GUI cleanup guard across all possible roots
+    pcall(function()
+        if type(gethui) == "function" then
+            local ok, hui = pcall(gethui)
+            if ok and hui then
+                local g = hui:FindFirstChild("BF_Menu")
+                if g then g:Destroy() end
+            end
         end
     end)
+    pcall(function()
+        local cg = game:GetService("CoreGui")
+        local g = cg:FindFirstChild("BF_Menu")
+        if g then g:Destroy() end
+    end)
+    pcall(function()
+        local lp = game:GetService("Players").LocalPlayer
+        local pg = lp and lp:FindFirstChild("PlayerGui")
+        local g = pg and pg:FindFirstChild("BF_Menu")
+        if g then g:Destroy() end
+    end)
 
-    table.clear(_loadedModules)
-    getgenv().BF_LOADED  = false
-    getgenv().BF_LOADING = false
-    print("[BF] Cleaned up successfully.")
+    if type(genv.BF_MODULES) == "table" then
+        table.clear(genv.BF_MODULES)
+    end
+    genv.BF_LOADED  = false
+    genv.BF_LOADING = false
 end
 
--- ── 3D Rendering guard ───────────────────────────────────────
--- Modules may lower QualityLevel during farming;
--- always restore on cleanup (handled above).
+-- ── Anti-AFK (tracked so re-execute never stacks) ────────────
+do
+    local ok, idleConn = pcall(function()
+        local VU = game:GetService("VirtualUser")
+        local LP = game:GetService("Players").LocalPlayer
+        return LP.Idled:Connect(function()
+            pcall(function()
+                VU:CaptureController()
+                VU:ClickButton2(Vector2.new(0, 0))
+            end)
+        end)
+    end)
+    if ok and idleConn then
+        table.insert(genv.BF_CONNECTIONS, idleConn)
+    end
+end
 
--- ── Boot ─────────────────────────────────────────────────────
-local ok, err = pcall(loadAll)
-if not ok then
-    warn("[BF] Load error:", err)
-    getgenv().BF_LOADING = false
+-- ── Boot Sequence ────────────────────────────────────────────
+local bootOk, bootErr = pcall(function()
+    -- Core modules (strict dependency order)
+    genv.BF_REQUIRE("core/config.lua")
+    genv.BF_REQUIRE("core/adapter.lua")
+    genv.BF_REQUIRE("core/cache.lua")
+    genv.BF_REQUIRE("core/movement.lua")
+    genv.BF_REQUIRE("core/combat.lua")
+    local Scheduler = genv.BF_REQUIRE("core/scheduler.lua")
+
+    -- Data
+    genv.BF_REQUIRE("data/quests.lua")
+
+    -- Feature modules (self-register into Scheduler)
+    genv.BF_REQUIRE("modules/world.lua")
+    genv.BF_REQUIRE("modules/raid.lua")
+    genv.BF_REQUIRE("modules/farm.lua")
+    genv.BF_REQUIRE("modules/sea.lua")
+
+    -- UI
+    local Menu = genv.BF_REQUIRE("ui/menu.lua")
+
+    Scheduler.start()
+    Menu.build()
+end)
+
+-- Always reset BF_LOADING even if a module fails to load
+pcall(function()
+    genv.BF_LOADING = false
+end)
+
+if not bootOk then
+    pcall(genv.BF_CLEANUP)
+    pcall(function()
+        genv.BF_LOADING = false
+        genv.BF_LOADED  = false
+    end)
+    warn("[BF] Boot failed:", tostring(bootErr))
     return
 end
 
--- Start scheduler
-local sched = _loadedModules.scheduler
-if sched then sched.start() end
-
--- Build UI
-local menu = _loadedModules.menu
-if menu and menu.build then
-    local gui = menu.build()
-    print("[BF] UI built:", gui and gui.Name or "nil")
-end
-
-getgenv().BF_LOADED  = true
-getgenv().BF_LOADING = false
-
-print([[
-╔══════════════════════════════════════════╗
-║   BloxFruits Script  •  Loaded ✓         ║
-║   Press RightShift to toggle the menu    ║
-║   getgenv().BF_CLEANUP() to reset        ║
-╚══════════════════════════════════════════╝
-]])
+genv.BF_LOADED = true
+print("[BF] Loaded successfully. Press RightShift to toggle the menu.")

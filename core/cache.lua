@@ -1,34 +1,32 @@
 -- ============================================================
 -- core/cache.lua  –  Event-Driven Entity Cache
 -- ============================================================
--- NEVER calls GetDescendants() in a loop.
--- Uses ChildAdded / ChildRemoved + CharacterAdded to build
--- live sets of:
---   • Enemies       (Workspace.Enemies children)
---   • SeaBeasts     (Workspace.SeaBeasts children, Sea2/3)
---   • DroppedFruits (Workspace.Fruits children)
---   • BerryBushes   (Workspace.BerryBushes children)
---   • CharParts     (all BaseParts in LocalPlayer.Character)
+-- Zero GetDescendants() in loops.
+-- Uses ChildAdded / ChildRemoved / CharacterAdded events for:
+--   • Enemies       (Workspace.Enemies)
+--   • SeaBeasts     (Workspace.SeaBeasts)
+--   • Boats         (Workspace.Boats)
+--   • DroppedFruits (Workspace.Fruits + Workspace direct drops)
+--   • BerryBushes   (Workspace.BerryBushes + CollectionService tag)
+--   • CharParts     (cached once on CharacterAdded)
 -- ============================================================
 
-local Players    = game:GetService("Players")
-local Workspace  = game:GetService("Workspace")
-local LP         = Players.LocalPlayer
+local Players           = game:GetService("Players")
+local Workspace         = game:GetService("Workspace")
+local CollectionService = game:GetService("CollectionService")
+local LP                = Players.LocalPlayer
 
 local Cache = {}
-Cache._connections = {}   -- all RBXScriptConnections tracked for cleanup
+Cache._connections = {}
 
--- ── Helper: track a connection ───────────────────────────────
 local function track(conn)
     table.insert(Cache._connections, conn)
     return conn
 end
 
--- ── Generic folder watcher ───────────────────────────────────
--- Returns a {entities} table that stays current via events.
+-- ── Generic Folder Watcher ───────────────────────────────────
 local function watchFolder(folderName, filter)
-    local set    = {}   -- [instance] = true
-    local folder
+    local set = {}
 
     local function addChild(child)
         if filter and not filter(child) then return end
@@ -40,77 +38,137 @@ local function watchFolder(folderName, filter)
         end))
     end
 
-    local function tryBind(parent)
-        folder = parent:FindFirstChild(folderName)
-        if not folder then
-            track(parent.ChildAdded:Connect(function(c)
-                if c.Name == folderName then
-                    folder = c
-                    for _, v in ipairs(c:GetChildren()) do addChild(v) end
-                    track(c.ChildAdded:Connect(addChild))
-                    track(c.ChildRemoved:Connect(function(r) set[r] = nil end))
-                end
-            end))
-            return
+    local function bindFolder(folder)
+        for _, v in ipairs(folder:GetChildren()) do
+            addChild(v)
         end
-        for _, v in ipairs(folder:GetChildren()) do addChild(v) end
         track(folder.ChildAdded:Connect(addChild))
-        track(folder.ChildRemoved:Connect(function(r) set[r] = nil end))
+        track(folder.ChildRemoved:Connect(function(r)
+            set[r] = nil
+        end))
     end
 
-    tryBind(Workspace)
+    local folder = Workspace:FindFirstChild(folderName)
+    if folder then
+        bindFolder(folder)
+    else
+        track(Workspace.ChildAdded:Connect(function(c)
+            if c.Name == folderName then
+                bindFolder(c)
+            end
+        end))
+    end
+
     return set
 end
 
--- ── Enemies ──────────────────────────────────────────────────
--- Filter: must have Humanoid + HumanoidRootPart
-local function isEnemy(v)
-    return v:FindFirstChildOfClass("Humanoid") ~= nil
-       and v:FindFirstChild("HumanoidRootPart") ~= nil
+-- ── Entity Sets ──────────────────────────────────────────────
+local function isModel(v)
+    return v:IsA("Model")
 end
 
-Cache.Enemies      = watchFolder("Enemies",    isEnemy)
-Cache.SeaBeasts    = watchFolder("SeaBeasts",  isEnemy)
-Cache.DroppedFruits= watchFolder("Fruits",     nil)
-Cache.BerryBushes  = watchFolder("BerryBushes",nil)
+Cache.Enemies   = watchFolder("Enemies",   isModel)
+Cache.SeaBeasts = watchFolder("SeaBeasts", isModel)
+Cache.Boats     = watchFolder("Boats",     isModel)
 
--- ── Character Parts (cached once, refreshed on CharacterAdded) ─
+-- Dropped Fruits: watch Workspace.Fruits AND direct dropped fruit tools/models in Workspace
+Cache.DroppedFruits = watchFolder("Fruits", nil)
+
+local function isDroppedFruit(inst)
+    if inst:IsA("Tool") and (inst.Name:find("Fruit") or inst:FindFirstChild("Fruit")) then
+        return true
+    end
+    if inst:IsA("Model") and (inst.Name:find("Fruit") or inst:FindFirstChild("Fruit")) and inst:FindFirstChild("Handle") then
+        return true
+    end
+    return false
+end
+
+for _, child in ipairs(Workspace:GetChildren()) do
+    if isDroppedFruit(child) then
+        Cache.DroppedFruits[child] = true
+    end
+end
+track(Workspace.ChildAdded:Connect(function(child)
+    if isDroppedFruit(child) then
+        Cache.DroppedFruits[child] = true
+    end
+end))
+track(Workspace.ChildRemoved:Connect(function(child)
+    Cache.DroppedFruits[child] = nil
+end))
+
+-- Berry Bushes: folder watcher + CollectionService event fallback
+Cache.BerryBushes = watchFolder("BerryBushes", nil)
+pcall(function()
+    for _, inst in ipairs(CollectionService:GetTagged("BerryBush")) do
+        if inst:IsDescendantOf(Workspace) then
+            Cache.BerryBushes[inst] = true
+        end
+    end
+    track(CollectionService:GetInstanceAddedSignal("BerryBush"):Connect(function(inst)
+        if inst:IsDescendantOf(Workspace) then
+            Cache.BerryBushes[inst] = true
+        end
+    end))
+    track(CollectionService:GetInstanceRemovedSignal("BerryBush"):Connect(function(inst)
+        Cache.BerryBushes[inst] = nil
+    end))
+end)
+
+-- ── Character BasePart Cache ─────────────────────────────────
 Cache.CharParts = {}
 
 local function cacheCharParts(char)
-    table.wipe(Cache.CharParts)
+    table.clear(Cache.CharParts)
     for _, v in ipairs(char:GetDescendants()) do
         if v:IsA("BasePart") then
-            Cache.CharParts[#Cache.CharParts + 1] = v
+            table.insert(Cache.CharParts, v)
         end
     end
-    -- also watch for new parts (e.g. accessories added late)
     track(char.DescendantAdded:Connect(function(v)
         if v:IsA("BasePart") then
-            Cache.CharParts[#Cache.CharParts + 1] = v
+            table.insert(Cache.CharParts, v)
         end
     end))
     track(char.DescendantRemoving:Connect(function(v)
         if v:IsA("BasePart") then
             for i, p in ipairs(Cache.CharParts) do
-                if p == v then table.remove(Cache.CharParts, i) break end
+                if p == v then
+                    table.remove(Cache.CharParts, i)
+                    break
+                end
             end
         end
     end))
 end
 
-if LP.Character then cacheCharParts(LP.Character) end
+if LP.Character then
+    cacheCharParts(LP.Character)
+end
 track(LP.CharacterAdded:Connect(cacheCharParts))
 
--- ── Closest helpers ──────────────────────────────────────────
--- Returns closest enemy model to a given position within maxDist
-function Cache.closestEnemy(pos, maxDist)
+-- ── Query Helpers ────────────────────────────────────────────
+local function isAliveEnemy(model)
+    if not model or not model.Parent then return false end
+    local hum = model:FindFirstChildOfClass("Humanoid")
+    local hrp = model:FindFirstChild("HumanoidRootPart")
+    return hum ~= nil and hum.Health > 0 and hrp ~= nil
+end
+
+function Cache.closestEnemy(pos, maxDist, nameFilter)
     local best, bestDist = nil, maxDist or math.huge
+    local lf = nameFilter and nameFilter:lower() or nil
     for model in pairs(Cache.Enemies) do
-        local hrp = model:FindFirstChild("HumanoidRootPart")
-        if hrp then
-            local d = (hrp.Position - pos).Magnitude
-            if d < bestDist then bestDist = d; best = model end
+        if isAliveEnemy(model) then
+            if not lf or model.Name:lower():find(lf, 1, true) then
+                local hrp = model:FindFirstChild("HumanoidRootPart")
+                local d = (hrp.Position - pos).Magnitude
+                if d < bestDist then
+                    bestDist = d
+                    best = model
+                end
+            end
         end
     end
     return best, bestDist
@@ -119,38 +177,77 @@ end
 function Cache.closestSeaBeast(pos, maxDist)
     local best, bestDist = nil, maxDist or math.huge
     for model in pairs(Cache.SeaBeasts) do
-        local hrp = model:FindFirstChild("HumanoidRootPart")
-        if hrp then
-            local d = (hrp.Position - pos).Magnitude
-            if d < bestDist then bestDist = d; best = model end
+        if model and model.Parent then
+            local hrp = model:FindFirstChild("HumanoidRootPart") or model.PrimaryPart
+            local hum = model:FindFirstChildOfClass("Humanoid")
+            if hrp and (not hum or hum.Health > 0) then
+                local d = (hrp.Position - pos).Magnitude
+                if d < bestDist then
+                    bestDist = d
+                    best = model
+                end
+            end
         end
     end
     return best, bestDist
 end
 
--- Filter enemies by name substring (case-insensitive)
+function Cache.closestBoat(pos, maxDist)
+    local best, bestDist = nil, maxDist or math.huge
+    for boat in pairs(Cache.Boats) do
+        if boat and boat.Parent then
+            local seat = boat:FindFirstChildOfClass("VehicleSeat") or boat.PrimaryPart
+            if seat then
+                local d = (seat.Position - pos).Magnitude
+                if d < bestDist then
+                    bestDist = d
+                    best = boat
+                end
+            end
+        end
+    end
+    return best, bestDist
+end
+
 function Cache.enemiesByName(nameFilter)
     local results = {}
-    local lf = nameFilter:lower()
+    local lf = (nameFilter and nameFilter ~= "") and nameFilter:lower() or nil
     for model in pairs(Cache.Enemies) do
-        if model.Name:lower():find(lf, 1, true) then
-            results[#results+1] = model
+        if isAliveEnemy(model) then
+            if not lf or model.Name:lower():find(lf, 1, true) then
+                table.insert(results, model)
+            end
         end
     end
     return results
 end
 
+function Cache.getUniqueEnemyNames()
+    local seen, names = {}, {}
+    for model in pairs(Cache.Enemies) do
+        if isAliveEnemy(model) and not seen[model.Name] then
+            seen[model.Name] = true
+            table.insert(names, model.Name)
+        end
+    end
+    table.sort(names)
+    return names
+end
+
 -- ── Cleanup ──────────────────────────────────────────────────
 function Cache.destroy()
     for _, c in ipairs(Cache._connections) do
-        pcall(function() c:Disconnect() end)
+        pcall(function()
+            c:Disconnect()
+        end)
     end
-    table.wipe(Cache._connections)
-    table.wipe(Cache.Enemies)
-    table.wipe(Cache.SeaBeasts)
-    table.wipe(Cache.DroppedFruits)
-    table.wipe(Cache.BerryBushes)
-    table.wipe(Cache.CharParts)
+    table.clear(Cache._connections)
+    table.clear(Cache.Enemies)
+    table.clear(Cache.SeaBeasts)
+    table.clear(Cache.Boats)
+    table.clear(Cache.DroppedFruits)
+    table.clear(Cache.BerryBushes)
+    table.clear(Cache.CharParts)
 end
 
 return Cache

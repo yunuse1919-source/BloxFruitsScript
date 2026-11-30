@@ -1,151 +1,287 @@
 -- ============================================================
--- core/adapter.lua  –  Throttled CommF_ Wrapper & Helpers
+-- core/adapter.lua  –  Throttled Remote Wrapper & Game Helpers
 -- ============================================================
--- ALL Blox Fruits remote calls go through this module.
--- Per-action rate limiting enforces minimum 0.45 s cooldown.
+-- Isolates ALL Blox Fruits remote paths and enforces a minimum
+-- 0.45s cooldown per CommF_ action bucket.
 -- ============================================================
 
-local Config  = require(script.Parent.config)
-local adapter = {}
+local Config = getgenv().BF_REQUIRE("core/config.lua")
 
--- ── Service refs ─────────────────────────────────────────────
-local RS        = game:GetService("RunService")
-local Players   = game:GetService("Players")
-local LP        = Players.LocalPlayer
+local Players           = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local VirtualUser       = game:GetService("VirtualUser")
+local LP                = Players.LocalPlayer
 
--- ── Remote handle (lazy-resolved once) ──────────────────────
+local Adapter = {}
+
+-- ── Sea Detection ────────────────────────────────────────────
+local _currentSea = 1
+do
+    local id = game.PlaceId
+    if id == Config.SeaIDs.Sea3 then
+        _currentSea = 3
+    elseif id == Config.SeaIDs.Sea2 then
+        _currentSea = 2
+    else
+        _currentSea = 1
+    end
+end
+
+function Adapter.getSea()
+    return _currentSea
+end
+
+-- ── Portal Coordinates (Sea 2 & Sea 3) ───────────────────────
+local PORTALS = {
+    [2] = {
+        Vector3.new(2284.91, 15.15, 905.48),    -- Swan's Room
+        Vector3.new(-288.46, 306.13, 597.99),   -- Mansion
+        Vector3.new(923.21, 126.97, 32852.83),  -- Cursed Ship Inside
+        Vector3.new(-6508.55, 89.03, -132.83),  -- Cursed Ship Outside
+    },
+    [3] = {
+        Vector3.new(-5075.50, 314.51, -3150.02), -- Castle on the Sea
+        Vector3.new(-12471.16, 374.94, -7551.67),-- Floating Turtle Mansion
+        Vector3.new(5745.32, 610.44, -276.60),   -- Hydra Island
+        Vector3.new(5314.58, 25.41, -125.94),    -- Beautiful Pirate / Portal
+        Vector3.new(-16813.44, 58.52, 304.87),   -- Tiki Outpost
+    },
+}
+
+-- ── Lazy Remote Resolvers ────────────────────────────────────
 local _commF
 local function getCommF()
-    if _commF and _commF.Parent then return _commF end
-    _commF = game:GetService("ReplicatedStorage"):WaitForChild("Remotes", 10)
-              :WaitForChild("CommF_", 10)
+    if _commF and _commF.Parent then
+        return _commF
+    end
+    local remotes = ReplicatedStorage:FindFirstChild("Remotes")
+    if not remotes then
+        remotes = ReplicatedStorage:WaitForChild("Remotes", 5)
+    end
+    if not remotes then return nil end
+    _commF = remotes:FindFirstChild("CommF_") or remotes:WaitForChild("CommF_", 5)
     return _commF
 end
 
--- ── Sea detection ────────────────────────────────────────────
-local _currentSea = 0
-local function detectSea()
-    local id = game.PlaceId
-    if id == Config.SeaIDs.Sea3 then _currentSea = 3
-    elseif id == Config.SeaIDs.Sea2 then _currentSea = 2
-    else _currentSea = 1 end
-    return _currentSea
+local _regAttack, _regHit
+local function getNetRemotes()
+    if _regAttack and _regAttack.Parent and _regHit and _regHit.Parent then
+        return _regAttack, _regHit
+    end
+    local modules = ReplicatedStorage:FindFirstChild("Modules")
+    local net = modules and modules:FindFirstChild("Net")
+    if net then
+        _regAttack = net:FindFirstChild("RE/RegisterAttack")
+        _regHit    = net:FindFirstChild("RE/RegisterHit")
+    end
+    return _regAttack, _regHit
 end
-adapter.getSea = function() return _currentSea end
 
--- initialise immediately
-detectSea()
-
--- ── Rate-limiter ─────────────────────────────────────────────
--- Bucket = string key → last call timestamp
-local _buckets  = {}
-local _globalTs = 0
+-- ── Rate Limiter ─────────────────────────────────────────────
+local _buckets = {}
 
 local function canFire(bucket, cooldown)
     local now  = tick()
-    local cd   = cooldown or Config.Adapter.GlobalCooldown
-    if (now - _globalTs) < Config.Adapter.GlobalCooldown then return false end
+    local cd   = math.max(cooldown or Config.Adapter.GlobalCooldown, Config.Adapter.GlobalCooldown)
     local last = _buckets[bucket] or 0
-    if (now - last) < cd then return false end
-    return true
+    return (now - last) >= cd
 end
 
 local function markFired(bucket)
-    local now       = tick()
-    _buckets[bucket] = now
-    _globalTs        = now
+    _buckets[bucket] = tick()
 end
 
--- ── Core invoke wrapper ──────────────────────────────────────
--- Returns (result, err) or (nil, "throttled") if rate-limited
-function adapter.invoke(bucket, cooldown, ...)
+-- Separate fast-attack cooldown check
+local _lastAttack = 0
+local function canAttack()
+    return (tick() - _lastAttack) >= Config.Adapter.AttackCooldown
+end
+
+-- ── Core Throttled CommF_ Invoke ─────────────────────────────
+function Adapter.invoke(bucket, cooldown, ...)
     if not canFire(bucket, cooldown) then
         return nil, "throttled"
     end
     local cf = getCommF()
-    if not cf then return nil, "no_remote" end
-    local ok, res = pcall(function(...)
-        return cf:InvokeServer(...)
-    end, ...)
+    if not cf then
+        return nil, "no_remote"
+    end
     markFired(bucket)
-    if ok then return res, nil else return nil, res end
-end
-
--- ── Convenience wrappers ─────────────────────────────────────
-
--- Quest helpers
-function adapter.acceptQuest(questId)
-    return adapter.invoke("quest_accept", 1.5, "acceptQuest", questId)
-end
-
-function adapter.abandonQuest()
-    return adapter.invoke("quest_abandon", 1.5, "abandonQuest")
-end
-
--- Fruit store
-function adapter.storeFruit()
-    return adapter.invoke("store_fruit", 2.0, "storeFruit")
-end
-
--- Auto-buy raid chip
-function adapter.buyRaidChip(chipName)
-    return adapter.invoke("buy_chip_"..chipName, 3.0, "BuyRaidChip", chipName)
-end
-
--- Start raid / enter portal
-function adapter.requestEntrance(pos)
-    return adapter.invoke("portal", Config.Movement.PortalCooldown,
-        "requestEntrance", pos)
-end
-
--- Buso Haki
-function adapter.enableBuso()
-    return adapter.invoke("buso", 5.0, "Buso")
-end
-
--- Fast Attack (called from combat.lua in tight loop — uses separate bucket)
-function adapter.sendAttack(mobHRP)
-    local cd = Config.Adapter.AttackCooldown
-    if not canFire("atk", cd) then return nil, "throttled" end
-    local cf = getCommF()
-    if not cf then return nil, "no_remote" end
-    -- Blox Fruits click-attack remote path
+    local args = { ... }
     local ok, res = pcall(function()
-        cf:FireServer("Attack", mobHRP)
+        return cf:InvokeServer(table.unpack(args))
     end)
-    markFired("atk")
-    return ok, res
+    if ok then
+        return res, nil
+    end
+    return nil, res
 end
 
--- Equip weapon slot by type name ("Melee","Sword","BloxFruit")
-function adapter.equipWeapon(slotType)
-    return adapter.invoke("equip_"..slotType, 1.0, "EquipTool", slotType)
+-- ── Quest Helpers ────────────────────────────────────────────
+function Adapter.acceptQuest(questId, questIndex)
+    return Adapter.invoke("quest_accept", 0.6, "StartQuest", questId, questIndex or 1)
 end
 
--- Sea-beast remote (summon / aggro)
-function adapter.callSeaEvent(eventType)
-    return adapter.invoke("sea_"..eventType, 3.0, eventType)
+function Adapter.abandonQuest()
+    return Adapter.invoke("quest_abandon", 0.6, "AbandonQuest")
 end
 
--- ── Portal helper (auto-decide fly vs portal) ────────────────
-function adapter.travelTo(targetPos)
+function Adapter.getEliteQuest()
+    return Adapter.invoke("elite_quest", 2.0, "EliteHunter")
+end
+
+-- ── Fruit Helpers ────────────────────────────────────────────
+function Adapter.storeFruit(fruitName, toolInstance)
+    if fruitName and toolInstance then
+        return Adapter.invoke("store_fruit", 0.8, "StoreFruit", fruitName, toolInstance)
+    end
     local char = LP.Character
-    if not char then return "no_char" end
-    local hrp = char:FindFirstChild("HumanoidRootPart")
-    if not hrp then return "no_hrp" end
-    local dist = (hrp.Position - targetPos).Magnitude
+    local bp   = LP:FindFirstChild("Backpack")
+    local containers = { char, bp }
+    for _, container in ipairs(containers) do
+        if container then
+            for _, item in ipairs(container:GetChildren()) do
+                if item:IsA("Tool") and (item.Name:find("Fruit") or item:FindFirstChild("Fruit")) then
+                    local orig = item:GetAttribute("OriginalName") or item.Name
+                    return Adapter.invoke("store_fruit", 0.8, "StoreFruit", orig, item)
+                end
+            end
+        end
+    end
+    return nil, "no_fruit_tool"
+end
 
-    if dist > Config.Movement.PortalThreshold and _currentSea >= 2 then
-        -- Try portal first; movement.lua will fly to finalise
-        adapter.requestEntrance(targetPos)
-        return "portal"
+function Adapter.buyFruit(fruitName)
+    return Adapter.invoke("buy_fruit_" .. tostring(fruitName), 1.5, "PurchaseRawFruit", fruitName, false)
+end
+
+-- ── Raid Helpers ─────────────────────────────────────────────
+function Adapter.buyRaidChip(raidName)
+    return Adapter.invoke("buy_chip_" .. tostring(raidName), 1.5, "RaidsNpc", "Select", raidName)
+end
+
+function Adapter.startRaid()
+    return Adapter.invoke("start_raid", 1.5, "RaidsNpc", "Start")
+end
+
+-- ── Portal Helper ────────────────────────────────────────────
+function Adapter.requestEntrance(portalPos)
+    return Adapter.invoke("portal", Config.Movement.PortalCooldown, "requestEntrance", portalPos)
+end
+
+function Adapter.getBestPortal(originPos, targetPos)
+    if _currentSea < 2 then return nil end
+    local list = PORTALS[_currentSea]
+    if not list then return nil end
+
+    local directDist = (originPos - targetPos).Magnitude
+    if directDist <= Config.Movement.PortalThreshold then
+        return nil
+    end
+
+    local bestPortal, bestDist = nil, directDist - 350
+    for _, portalPos in ipairs(list) do
+        local distFromPortal = (portalPos - targetPos).Magnitude
+        if distFromPortal < bestDist then
+            bestDist   = distFromPortal
+            bestPortal = portalPos
+        end
+    end
+    return bestPortal
+end
+
+function Adapter.travelTo(targetPos)
+    local char = LP.Character
+    local hrp  = char and char:FindFirstChild("HumanoidRootPart")
+    if not hrp then return "no_hrp" end
+
+    local portal = Adapter.getBestPortal(hrp.Position, targetPos)
+    if portal then
+        local _, err = Adapter.requestEntrance(portal)
+        if err == nil then
+            return "portal"
+        end
     end
     return "fly"
 end
 
--- ── Fruit buy from shop ──────────────────────────────────────
-function adapter.buyFruit(fruitName)
-    return adapter.invoke("buy_fruit_"..fruitName, 3.0, "BuyFruit", fruitName)
+-- ── Combat Helpers ───────────────────────────────────────────
+function Adapter.enableBuso()
+    local char = LP.Character
+    if not char then return false end
+    if char:FindFirstChild("HasBuso") then
+        return true
+    end
+    local _, err = Adapter.invoke("buso", 2.0, "Buso")
+    return err == nil
 end
 
-return adapter
+function Adapter.equipWeapon(weaponType)
+    local char = LP.Character
+    if not char then return false end
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    if not hum then return false end
+
+    local want = (weaponType == "BloxFruit") and "Blox Fruit" or weaponType
+
+    -- Check already equipped
+    for _, item in ipairs(char:GetChildren()) do
+        if item:IsA("Tool") and (item.ToolTip == want or item.ToolTip == weaponType) then
+            return true
+        end
+    end
+
+    -- Check backpack
+    local bp = LP:FindFirstChild("Backpack")
+    if not bp then return false end
+    for _, item in ipairs(bp:GetChildren()) do
+        if item:IsA("Tool") and (item.ToolTip == want or item.ToolTip == weaponType) then
+            pcall(function()
+                hum:EquipTool(item)
+            end)
+            return true
+        end
+    end
+    return false
+end
+
+function Adapter.sendAttack(mobHRP, extraTargets)
+    if not canAttack() then return false, "throttled" end
+    _lastAttack = tick()
+
+    local regAtk, regHit = getNetRemotes()
+    if regAtk and regHit and mobHRP and mobHRP.Parent then
+        local hitList = {}
+        if type(extraTargets) == "table" then
+            for _, model in ipairs(extraTargets) do
+                local hrp = model:FindFirstChild("HumanoidRootPart")
+                if hrp then
+                    table.insert(hitList, { model, hrp })
+                end
+            end
+        end
+        if #hitList == 0 and mobHRP.Parent then
+            table.insert(hitList, { mobHRP.Parent, mobHRP })
+        end
+        local ok = pcall(function()
+            regAtk:FireServer(0.4)
+            regHit:FireServer(mobHRP, hitList)
+        end)
+        if ok then return true, nil end
+    end
+
+    -- Fallback: activate equipped tool / VirtualUser click
+    local ok = pcall(function()
+        local char = LP.Character
+        local tool = char and char:FindFirstChildOfClass("Tool")
+        if tool then
+            tool:Activate()
+        else
+            VirtualUser:CaptureController()
+            VirtualUser:ClickButton1(Vector2.new(0, 0))
+        end
+    end)
+    return ok, nil
+end
+
+return Adapter

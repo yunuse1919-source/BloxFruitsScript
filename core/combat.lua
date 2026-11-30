@@ -1,72 +1,80 @@
 -- ============================================================
 -- core/combat.lua  –  Safe Fast Attack, Auto Buso, Bring Mob
 -- ============================================================
--- Attack loop runs at 0.12–0.16 s with math.random jitter.
--- Weapon auto-equip and Buso Haki use adapter.lua throttling.
--- Bring Mob: ownership-checked, collision-disabled, WalkSpeed=0.
+-- Attack jitter: 0.12s - 0.16s.
+-- Auto equip selected weapon & Buso Haki.
+-- Bring Mob: <= 250 studs, pcall-guarded isnetworkowner(),
+-- zero GetDescendants() in loops (caches mob parts once).
 -- ============================================================
 
-local Players    = game:GetService("Players")
-local RS         = game:GetService("RunService")
-local LP         = Players.LocalPlayer
-local Config     = require(script.Parent.config)
-local Cache      = require(script.Parent.cache)
-local Adapter    = require(script.Parent.adapter)
-local Movement   = require(script.Parent.movement)
+local Config   = getgenv().BF_REQUIRE("core/config.lua")
+local Cache    = getgenv().BF_REQUIRE("core/cache.lua")
+local Adapter  = getgenv().BF_REQUIRE("core/adapter.lua")
+local Movement = getgenv().BF_REQUIRE("core/movement.lua")
 
-local Combat       = {}
-Combat._attacking  = false
-Combat._thread     = nil
-Combat._connections = {}
+local Players = game:GetService("Players")
+local LP      = Players.LocalPlayer
 
--- ── Helpers ──────────────────────────────────────────────────
+local Combat      = {}
+Combat._attacking = false
+Combat._thread    = nil
+Combat._nextHit   = 0
+
+-- Weak-keyed cache of mob BaseParts so BringMob never calls GetDescendants() in a loop
+local _mobParts = setmetatable({}, { __mode = "k" })
+
 local function getHRP()
     local char = LP.Character
     return char and char:FindFirstChild("HumanoidRootPart")
 end
 
 local function isAlive(model)
+    if not model or not model.Parent then return false end
     local hum = model:FindFirstChildOfClass("Humanoid")
-    return hum and hum.Health > 0
+    return hum ~= nil and hum.Health > 0
 end
 
 local function networkOwned(part)
-    -- Prefer the executor-provided isnetworkowner() (client-side, works in exploit context).
-    -- Fall back gracefully if the function isn't exposed by the executor.
-    local ok, result = pcall(function()
+    local ok, owned = pcall(function()
         if type(isnetworkowner) == "function" then
             return isnetworkowner(part)
         end
-        -- Secondary fallback: check network ownership tag if present
-        return part:FindFirstChild("NetworkOwnership") ~= nil
+        return true
     end)
-    return ok and result == true
+    return ok and owned == true
 end
 
--- ── Auto Equip Weapon ─────────────────────────────────────────
+local function getMobParts(model)
+    local list = _mobParts[model]
+    if list then return list end
+    list = {}
+    for _, inst in ipairs(model:GetChildren()) do
+        if inst:IsA("BasePart") then
+            table.insert(list, inst)
+        end
+    end
+    _mobParts[model] = list
+    return list
+end
+
 function Combat.equipWeapon()
-    Adapter.equipWeapon(Config.Combat.WeaponType)
+    return Adapter.equipWeapon(Config.Combat.WeaponType)
 end
 
--- ── Auto Buso ────────────────────────────────────────────────
-local _lastBuso = 0
 function Combat.checkBuso()
-    if not Config.Combat.AutoBuso then return end
-    local now = tick()
-    if now - _lastBuso < 8 then return end   -- Buso lasts ~8 s, don't re-invoke too often
-    local ok = Adapter.enableBuso()
-    if ok then _lastBuso = now end
+    if Config.Combat.AutoBuso then
+        Adapter.enableBuso()
+    end
 end
 
--- ── Bring Mob ────────────────────────────────────────────────
--- Pull mobs within BringMobRange that we network-own.
--- Disables collision and freezes WalkSpeed.
-function Combat.bringMob(targets)
+-- ── Bring Mob (ownership-checked, collision-off, WalkSpeed=0) ─
+function Combat.bringMob(targets, anchorPos)
     if not Config.Combat.BringMob then return end
     local hrp = getHRP()
     if not hrp then return end
-    local origin = hrp.Position
-    local range  = Config.Combat.BringMobRange
+    local origin  = hrp.Position
+    local range   = Config.Combat.BringMobRange
+    local pullPos = anchorPos or (origin + hrp.CFrame.LookVector * 6)
 
     for _, model in ipairs(targets) do
         if isAlive(model) then
@@ -74,84 +82,90 @@ function Combat.bringMob(targets)
             if mobHRP then
                 local dist = (mobHRP.Position - origin).Magnitude
                 if dist <= range and networkOwned(mobHRP) then
-                    -- freeze humanoid
                     local hum = model:FindFirstChildOfClass("Humanoid")
-                    if hum then hum.WalkSpeed = 0 end
-                    -- disable collision on mob parts
-                    for _, p in ipairs(model:GetDescendants()) do
-                        if p:IsA("BasePart") then
-                            p.CanCollide = false
+                    if hum and hum.WalkSpeed ~= 0 then
+                        hum.WalkSpeed = 0
+                    end
+                    for _, part in ipairs(getMobParts(model)) do
+                        if part.Parent and part.CanCollide then
+                            part.CanCollide = false
                         end
                     end
-                    -- pull to 8 studs in front of player
-                    local pullPos = origin + hrp.CFrame.LookVector * 8
-                    mobHRP.CFrame = CFrame.new(pullPos)
+                    if (mobHRP.Position - pullPos).Magnitude > 4 then
+                        mobHRP.CFrame = CFrame.new(pullPos)
+                    end
                 end
             end
         end
     end
 end
 
--- ── Attack Loop ──────────────────────────────────────────────
--- Attacks the given model; loops until dead or cancelled.
--- Uses Adapter.sendAttack (rate-limited 0.12-0.16 s jitter).
+-- ── Non-blocking Single Attack Step (called by FSM ticks) ────
+function Combat.engageTarget(model, extraTargets)
+    if not isAlive(model) then return false end
+    local hrp    = getHRP()
+    local mobHRP = model:FindFirstChild("HumanoidRootPart")
+    if not hrp or not mobHRP then return false end
+
+    local hoverPos = mobHRP.Position + Config.Combat.AttackOffset
+    local dist     = (hrp.Position - mobHRP.Position).Magnitude
+
+    if dist > (Config.Combat.AttackRange + 10) then
+        Movement.flyTo(hoverPos)
+        return true
+    end
+
+    -- Hover safely above target and zero velocity
+    Movement.cancel()
+    hrp.AssemblyLinearVelocity  = Vector3.zero
+    hrp.AssemblyAngularVelocity = Vector3.zero
+    hrp.CFrame = CFrame.new(hoverPos, mobHRP.Position)
+
+    Combat.equipWeapon()
+    Combat.checkBuso()
+
+    if type(extraTargets) == "table" and #extraTargets > 0 then
+        Combat.bringMob(extraTargets, mobHRP.Position)
+    else
+        Combat.bringMob({ model }, mobHRP.Position)
+    end
+
+    local now = tick()
+    if now >= Combat._nextHit then
+        Adapter.sendAttack(mobHRP, extraTargets)
+        local jitter = Config.Combat.AttackMin
+            + math.random() * (Config.Combat.AttackMax - Config.Combat.AttackMin)
+        Combat._nextHit = now + jitter
+    end
+
+    return true
+end
+
+-- ── Blocking Helper (optional for standalone usage) ──────────
 function Combat.attackUntilDead(model, onDone)
     Combat.stop()
-
     Combat._attacking = true
     Combat._thread = task.spawn(function()
-        Combat.equipWeapon()
-        task.wait(0.4)
-
-        while Combat._attacking and model and model.Parent and isAlive(model) do
-            local hrp = getHRP()
-            if not hrp then task.wait(0.2) continue end
-
-            local mobHRP = model:FindFirstChild("HumanoidRootPart")
-            if not mobHRP then break end
-
-            -- Move within attack range
-            local dist = (hrp.Position - mobHRP.Position).Magnitude
-            if dist > Config.Combat.AttackRange then
-                Movement.flyTo(mobHRP.Position + Vector3.new(0,3,0))
-                task.wait(0.1)
-                continue
-            else
-                Movement.cancel()
-            end
-
-            -- Buso check
-            Combat.checkBuso()
-
-            -- Bring mob
-            Combat.bringMob({model})
-
-            -- Fire attack
-            Adapter.sendAttack(mobHRP)
-
-            -- Jitter delay
-            local jitter = Config.Combat.AttackMin
-                + math.random() * (Config.Combat.AttackMax - Config.Combat.AttackMin)
-            task.wait(jitter)
+        while Combat._attacking and isAlive(model) do
+            Combat.engageTarget(model)
+            task.wait(0.05)
         end
-
         Combat._attacking = false
         if onDone then task.defer(onDone) end
     end)
 end
 
--- ── Stop ─────────────────────────────────────────────────────
 function Combat.stop()
     Combat._attacking = false
     if Combat._thread then
-        task.cancel(Combat._thread)
+        pcall(task.cancel, Combat._thread)
         Combat._thread = nil
     end
 end
 
--- ── Cleanup ──────────────────────────────────────────────────
 function Combat.destroy()
     Combat.stop()
+    table.clear(_mobParts)
 end
 
 return Combat

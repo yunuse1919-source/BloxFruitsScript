@@ -1,181 +1,136 @@
 -- ============================================================
 -- modules/raid.lua
--- Features:  4) Auto Raid (Island 1–5 progression)
+-- Features:  4) Auto Raid (Island 1 -> 5 progression) [Priority 2]
 --            5) Auto Buy Raid Chip (selectable raid)
 -- ============================================================
 
-local Players    = game:GetService("Players")
-local LP         = Players.LocalPlayer
+local Config    = getgenv().BF_REQUIRE("core/config.lua")
+local Adapter   = getgenv().BF_REQUIRE("core/adapter.lua")
+local Cache     = getgenv().BF_REQUIRE("core/cache.lua")
+local Combat    = getgenv().BF_REQUIRE("core/combat.lua")
+local Movement  = getgenv().BF_REQUIRE("core/movement.lua")
+local Scheduler = getgenv().BF_REQUIRE("core/scheduler.lua")
 
-local Config     = require(script.Parent.Parent.core.config)
-local Adapter    = require(script.Parent.Parent.core.adapter)
-local Cache      = require(script.Parent.Parent.core.cache)
-local Combat     = require(script.Parent.Parent.core.combat)
-local Movement   = require(script.Parent.Parent.core.movement)
-local Scheduler  = require(script.Parent.Parent.core.scheduler)
+local Players   = game:GetService("Players")
+local Workspace = game:GetService("Workspace")
+local LP        = Players.LocalPlayer
 
 local Raid = {}
+Raid._currentIsland = 1
 
--- ── Raid State Machine ────────────────────────────────────────
-local State = {
-    IDLE       = "idle",
-    BUY_CHIP   = "buy_chip",
-    TRAVEL     = "travel",
-    WAIT_ENTER = "wait_enter",
-    FIGHTING   = "fighting",
-    NEXT_ISLAND= "next_island",
-    DONE       = "done",
-}
-
-local _raidState   = State.IDLE
-local _islandIndex = 1  -- 1 .. 5
-local _lastChipBuy = 0
-local _enterAttempt= 0
-local MAX_ENTER_ATTEMPTS = 8
-local ENTER_TIMEOUT = 25  -- seconds to wait for raid lobby
-
--- Island spawn CFrames inside the raid instance (approximate stable spots)
-local ISLAND_CFRAMES = {
-    CFrame.new(0,  200, 0),
-    CFrame.new(100,200, 0),
-    CFrame.new(200,200, 0),
-    CFrame.new(300,200, 0),
-    CFrame.new(400,200, 0),
-}
-
--- ── Auto Buy Raid Chip ────────────────────────────────────────
-local function buyChip()
-    if not Config.Features.AutoBuyChip then return true end  -- skip if disabled
-    local now = tick()
-    if now - _lastChipBuy < 5 then return false end
-
-    local raidName = Config.Raid.SelectedRaid
-    local npcPos   = Config.Raid.RaidNPCs[raidName]
-    if not npcPos then
-        warn("[Raid] No NPC position for raid:", raidName)
-        return false
-    end
-
-    -- Fly to NPC
-    Movement.flyToAsync(npcPos + Vector3.new(0,5,0))
-    task.wait(0.5)
-
-    local res, err = Adapter.buyRaidChip(raidName)
-    _lastChipBuy = tick()
-
-    if err and err ~= "throttled" then
-        warn("[Raid] BuyChip error:", err)
-        return false
-    end
-    return true
-end
-
--- ── Travel to raid entrance ───────────────────────────────────
-local function travelToRaidEntrance()
-    local raidName = Config.Raid.SelectedRaid
-    local npcPos   = Config.Raid.RaidNPCs[raidName]
-    if not npcPos then return end
-    Movement.flyToAsync(npcPos + Vector3.new(0,5,0))
-end
-
--- ── Detect if inside raid ────────────────────────────────────
--- Blox Fruits raids load a folder called "RaidMap" or similar.
-local function isInsideRaid()
-    return game:GetService("Workspace"):FindFirstChild("RaidMap") ~= nil
-        or game:GetService("Workspace"):FindFirstChild("RaidArea") ~= nil
-end
-
--- ── Kill all mobs on current island ──────────────────────────
-local function clearCurrentIsland()
-    local enemies = Cache.enemiesByName("")  -- all enemies
-    if #enemies == 0 then return true end   -- already clear
-
-    -- Attack each enemy until dead
-    for _, model in ipairs(enemies) do
-        if model.Parent and model:FindFirstChildOfClass("Humanoid") then
-            local done = false
-            Combat.attackUntilDead(model, function() done = true end)
-            local t = tick()
-            while not done and (tick() - t) < 60 do task.wait(0.2) end
-            if not done then
-                warn("[Raid] Enemy kill timeout, skipping")
-                Combat.stop()
+local function hasMicrochip()
+    local char = LP.Character
+    local bp   = LP:FindFirstChild("Backpack")
+    for _, container in ipairs({ char, bp }) do
+        if container then
+            for _, item in ipairs(container:GetChildren()) do
+                if item:IsA("Tool") and item.Name:find("Microchip") then
+                    return true
+                end
             end
         end
     end
-    return #Cache.enemiesByName("") == 0
+    return false
 end
 
--- ── Main FSM step ─────────────────────────────────────────────
-local function raidStep()
-    if _raidState == State.IDLE then
-        _islandIndex   = 1
-        _enterAttempt  = 0
-        _raidState     = Config.Features.AutoBuyChip
-                         and State.BUY_CHIP or State.TRAVEL
+local function getLocationsFolder()
+    local wo = Workspace:FindFirstChild("_WorldOrigin")
+    return wo and wo:FindFirstChild("Locations")
+end
 
-    elseif _raidState == State.BUY_CHIP then
-        local ok = buyChip()
-        if ok then _raidState = State.TRAVEL end
-
-    elseif _raidState == State.TRAVEL then
-        travelToRaidEntrance()
-        task.wait(0.5)
-        -- Invoke enter portal
-        local npcPos = Config.Raid.RaidNPCs[Config.Raid.SelectedRaid]
-        if npcPos then Adapter.requestEntrance(npcPos) end
-        _raidState   = State.WAIT_ENTER
-        _enterAttempt= 0
-
-    elseif _raidState == State.WAIT_ENTER then
-        _enterAttempt = _enterAttempt + 1
-        if isInsideRaid() then
-            _raidState = State.FIGHTING
-        elseif _enterAttempt > MAX_ENTER_ATTEMPTS then
-            warn("[Raid] Failed to enter raid after", MAX_ENTER_ATTEMPTS, "attempts, retrying")
-            _raidState = State.TRAVEL
+local function isInRaid()
+    local pg = LP:FindFirstChild("PlayerGui")
+    local main = pg and pg:FindFirstChild("Main")
+    local timer = main and main:FindFirstChild("Timer")
+    if timer and timer.Visible then
+        return true
+    end
+    local locs = getLocationsFolder()
+    if locs then
+        for i = 1, 5 do
+            if locs:FindFirstChild("Island " .. i) then
+                return true
+            end
         end
-        task.wait(1)
+    end
+    return false
+end
 
-    elseif _raidState == State.FIGHTING then
-        -- Fly to island spawn point
-        local cf = ISLAND_CFRAMES[_islandIndex]
-        if cf then Movement.flyToAsync(cf.Position) end
+local function getActiveIslandPart()
+    local locs = getLocationsFolder()
+    if not locs then return nil end
+    -- Prefer highest spawned island (1 -> 5 progression)
+    for i = 5, 1, -1 do
+        local isl = locs:FindFirstChild("Island " .. i)
+        if isl then
+            Raid._currentIsland = i
+            return isl
+        end
+    end
+    return nil
+end
 
-        local cleared = clearCurrentIsland()
+local function getLabEntrancePos()
+    local sea = Adapter.getSea()
+    if sea == 3 then
+        return Config.Raid.LabEntrance.Sea3
+    end
+    return Config.Raid.LabEntrance.Sea2
+end
 
-        if not isInsideRaid() then
-            -- Kicked out (raid ended or died)
-            _raidState = State.IDLE
+-- ── Non-blocking Priority 2 Step ─────────────────────────────
+local function raidStep()
+    local char = LP.Character
+    local hrp  = char and char:FindFirstChild("HumanoidRootPart")
+    if not hrp then return end
+
+    if not isInRaid() then
+        Raid._currentIsland = 1
+
+        -- Companion feature: Auto Buy Raid Chip
+        if Config.Features.AutoBuyChip and not hasMicrochip() then
+            Adapter.buyRaidChip(Config.Raid.SelectedRaid)
+        end
+
+        local labPos = getLabEntrancePos()
+        if (hrp.Position - labPos).Magnitude > 25 then
+            Movement.flyTo(labPos)
             return
         end
 
-        if cleared then
-            if Config.Raid.AutoNextIsland and _islandIndex < 5 then
-                _islandIndex = _islandIndex + 1
-                _raidState   = State.NEXT_ISLAND
+        Movement.cancel()
+        Adapter.startRaid()
+        return
+    end
+
+    -- Inside raid: attack nearby mobs first
+    local allEnemies = Cache.enemiesByName("")
+    local bestEnemy  = Cache.closestEnemy(hrp.Position, 1200)
+    if bestEnemy then
+        Combat.engageTarget(bestEnemy, allEnemies)
+        return
+    end
+
+    -- No enemies nearby: advance to current/next island (Island 1 -> 5)
+    if Config.Raid.AutoNextIsland then
+        local isl = getActiveIslandPart()
+        if isl and isl:IsA("BasePart") then
+            local targetPos = isl.Position + Vector3.new(0, 35, 0)
+            if (hrp.Position - targetPos).Magnitude > 20 then
+                Movement.flyTo(targetPos)
             else
-                _raidState = State.DONE
+                Movement.cancel()
             end
         end
-
-    elseif _raidState == State.NEXT_ISLAND then
-        task.wait(2)  -- wait for island teleport
-        _raidState = State.FIGHTING
-
-    elseif _raidState == State.DONE then
-        task.wait(5)
-        _raidState = State.IDLE  -- loop for another raid
     end
 end
 
-Scheduler.register(2, "AutoRaid", raidStep,
-    function() return Config.Features.AutoRaid end)
+Scheduler.register(2, "AutoRaid", raidStep, function()
+    return Config.Features.AutoRaid
+end)
 
--- ── Reset state when feature toggled off ──────────────────────
 function Raid.reset()
-    _raidState   = State.IDLE
-    _islandIndex = 1
+    Raid._currentIsland = 1
     Combat.stop()
     Movement.cancel()
 end
